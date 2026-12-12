@@ -42,6 +42,9 @@ class Settings:
     verifier_audience: str = "https://veilcare.local/verifier"
     credential_ttl_days: int = 30
     payment_intent_ttl_minutes: int = 60
+    # Phase E1 automatic wallet verification. OFF by default. Even when on, E1 has no real
+    # reader and no persistent verification state; see docs/architecture/E1_VERIFICATION_SERVICE.md.
+    wallet_verification_enabled: bool = False
 
 
 def get_settings() -> Settings:
@@ -58,4 +61,5 @@ def get_settings() -> Settings:
         testnet_receive_address=(os.getenv("VEILCARE_TESTNET_RECEIVE_ADDRESS") or "").strip(),
         operator_token=(os.getenv("VEILCARE_OPERATOR_TOKEN") or "").strip(),
         allow_simulation=_bool("VEILCARE_ALLOW_SIMULATION", True),
+        wallet_verification_enabled=_bool("VEILCARE_WALLET_VERIFICATION", False),
     )

@@ -55,10 +55,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["Content-Type", "Authorization"],
     )
 
-    from .routers import campaigns, donations, identity, transparency
+    from .routers import campaigns, donations, identity, transparency, verification
 
-    for r in (campaigns.router, donations.router, identity.router, transparency.router):
+    for r in (campaigns.router, donations.router, identity.router, transparency.router, verification.router):
         app.include_router(r)
+
+    # No verification service exists in E1 production: there is no real wallet reader yet.
+    # Tests inject one backed by a fake reader and an in-memory store.
+    app.state.verification_service = None
 
     @app.get("/api/health")
     def health():
