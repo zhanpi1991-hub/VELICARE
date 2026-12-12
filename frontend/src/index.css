@@ -1,0 +1,93 @@
+@import '@fontsource-variable/manrope';
+@import '@fontsource-variable/fraunces';
+@import 'tailwindcss';
+
+/* Fonts are bundled locally — VEILCARE makes no third-party font requests. */
+
+@theme {
+  --font-sans: 'Manrope Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Fraunces Variable', ui-serif, Georgia, serif;
+  --font-mono: ui-monospace, 'Cascadia Code', 'SF Mono', Consolas, monospace;
+
+  --color-ink-950: #060914;
+  --color-ink-900: #0a0f1f;
+  --color-ink-850: #0e1428;
+  --color-ink-800: #131a31;
+  --color-ink-700: #1d2645;
+  --color-ink-600: #2a3560;
+  --color-mist-400: #8d96b8;
+  --color-mist-300: #aab2cf;
+  --color-mist-200: #cfd5ea;
+  --color-mist-100: #eef0f9;
+
+  --color-veil-300: #c9b8ff;
+  --color-veil-400: #a98bff;
+  --color-veil-500: #8b63f6;
+  --color-veil-600: #6f45e0;
+  --color-veil-700: #5631b8;
+
+  --color-glow-300: #7fe9f4;
+  --color-glow-400: #3fd4e6;
+
+  --color-ok-400: #4ade9a;
+  --color-warn-400: #f5c451;
+  --color-risk-400: #ff7a8a;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background: var(--color-ink-950);
+  }
+  body {
+    @apply bg-ink-950 font-sans text-mist-200 antialiased;
+    background-image:
+      radial-gradient(1200px 600px at 85% -10%, rgb(111 69 224 / 0.16), transparent 60%),
+      radial-gradient(900px 500px at -10% 10%, rgb(63 212 230 / 0.06), transparent 60%);
+    background-attachment: fixed;
+    min-height: 100vh;
+  }
+  h1, h2, h3 {
+    @apply text-mist-100;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-glow-400);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  ::selection {
+    background: rgb(139 99 246 / 0.45);
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-ink-700/80 bg-ink-900/80 shadow-[0_1px_0_0_rgb(255_255_255/0.03)_inset];
+  }
+  .eyebrow {
+    @apply text-xs font-semibold uppercase tracking-[0.18em] text-veil-300;
+  }
+  .input {
+    @apply w-full rounded-xl border border-ink-600 bg-ink-850 px-3.5 py-2.5 text-sm text-mist-100 placeholder:text-mist-400 focus:border-veil-500 focus:outline-none;
+  }
+  .label {
+    @apply mb-1.5 block text-sm font-medium text-mist-200;
+  }
+  .veil-rule {
+    background: linear-gradient(90deg, transparent, rgb(169 139 255 / 0.5), rgb(63 212 230 / 0.35), transparent);
+    height: 1px;
+  }
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+.animate-rise { animation: rise 0.5s ease-out both; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after {
+  animation: none !important; transition: none !important;
+}

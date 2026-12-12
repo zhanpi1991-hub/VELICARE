@@ -1,0 +1,9 @@
+fastapi>=0.168
+uvicorn[standard]>=0.56
+SQLAlchemy>=2.1
+pydantic>=2.14
+cryptography>=51
+jwcrypto>=1.6
+sd-jwt==0.10.4
+pytest>=9
+httpx>=0.29

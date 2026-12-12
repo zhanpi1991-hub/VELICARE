@@ -1,0 +1,33 @@
+# Secrets & local state
+.env
+.env.*
+!.env.example
+backend/.data/
+*.db
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+dist/
+coverage/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Any local data dir, keys and certificates (defence in depth)
+.data/
+*.pem
+*.key
+*.p12
+*.pfx
+*.jwk.json
+*.log
