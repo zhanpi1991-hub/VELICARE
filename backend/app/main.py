@@ -9,7 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
 from .config import Settings, get_settings
-from .db import Base, init_engine, session_factory
+from .db import init_engine, session_factory
+from .migrations import ensure_schema
 from .models import Campaign, CampaignUpdate, Organization
 from .seed_data import CAMPAIGNS, ORGANIZATIONS, UPDATES
 from .services import audit
@@ -40,8 +41,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        engine = init_engine(settings.database_url)
-        Base.metadata.create_all(engine)
+        # Schema versioning (Phase E2.1): a new database is created from the migrations; an
+        # existing one must already be at the head revision, otherwise startup stops with the
+        # next step to take. Startup never upgrades or adopts an existing database
+        # (docs/architecture/E2_OPERATIONS.md).
+        ensure_schema(settings.database_url)
+        init_engine(settings.database_url)
         seed(settings)
         app.state.settings = settings
         app.state.issuer_key = load_or_create_issuer_key(settings.data_dir)

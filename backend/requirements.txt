@@ -7,3 +7,8 @@ jwcrypto>=1.6
 sd-jwt==0.10.4
 pytest>=9
 httpx>=0.29
+# Schema migrations (Phase E2.1). Exact pins; hashes and compatibility notes are recorded in
+# docs/architecture/E2_1_IMPLEMENTATION_PLAN.md section 3.
+alembic==1.20.1
+Mako==1.4.3
+MarkupSafe==3.0.4

@@ -36,6 +36,21 @@ Open http://localhost:5173 (API docs: http://127.0.0.1:8000/docs).
 
 Optional: copy `.env.example` to `backend/.env` (git-ignored) and set `VEILCARE_TESTNET_RECEIVE_ADDRESS` (your own testnet wallet's shielded address) and `VEILCARE_OPERATOR_TOKEN` to enable real testnet payment requests.
 
+### Database schema (Phase E2.1)
+
+The backend creates a new database from versioned migrations (`backend/migrations/`, SQLite only). At startup it only *checks* an existing database: if the database is not at the code's schema version, the backend stops with a message naming the next step. It never upgrades or adopts a database by itself.
+
+A database created before E2.1 (for example an existing `backend/.data/veilcare.db`) has no schema version, so the backend will refuse to start on it until it is adopted. Adoption is explicit, makes a verified backup first and changes nothing except adding a version table. Stop the backend first:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m app.db_admin status
+.\.venv\Scripts\python.exe -m app.db_admin adopt-baseline
+.\.venv\Scripts\python.exe -m app.db_admin adopt-baseline --confirm
+```
+
+The first two commands are read-only. Full procedure, backups and rollback: [docs/architecture/E2_OPERATIONS.md](docs/architecture/E2_OPERATIONS.md).
+
 ## Test
 
 ```powershell

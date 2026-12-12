@@ -1,4 +1,8 @@
+import hashlib
+import os
+import sqlite3
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,3 +42,56 @@ def client_factory(tmp_path):
     def _make(**overrides):
         return TestClient(create_app(make_settings(tmp_path, **overrides)))
     return _make
+
+
+# --- Demo-database guard (Phase E2.1) ---------------------------------------------------------
+# The real demo database must never be opened by the test suite. Every SQLite connection made by
+# any test (directly or through SQLAlchemy/Alembic) is checked, and the file's SHA-256, size and
+# modification time are compared before and after the whole session. Reading the file's bytes for
+# the hash opens it read-only and never through SQLite.
+
+DEMO_DB = (Path(__file__).resolve().parent.parent / ".data" / "veilcare.db").resolve()
+
+
+def _demo_fingerprint():
+    if not DEMO_DB.exists():
+        return None
+    st = DEMO_DB.stat()
+    return hashlib.sha256(DEMO_DB.read_bytes()).hexdigest(), st.st_size, st.st_mtime_ns
+
+
+def _sqlite_target(database) -> Path | None:
+    text = os.fsdecode(database) if isinstance(database, (bytes, os.PathLike)) else str(database)
+    if not text or text == ":memory:" or text.startswith("file::memory:"):
+        return None
+    if text.startswith("file:"):
+        parsed = urlparse(text)
+        text = unquote(parsed.path or text[len("file:"):].split("?", 1)[0])
+        if len(text) > 2 and text[0] == "/" and text[2] == ":":  # /D:/... on Windows
+            text = text[1:]
+    return Path(text).resolve()
+
+
+def targets_demo_db(database) -> bool:
+    target = _sqlite_target(database)
+    return target is not None and os.path.normcase(str(target)) == os.path.normcase(str(DEMO_DB))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def protect_demo_database(tmp_path_factory):
+    before = _demo_fingerprint()
+    real_connect = sqlite3.connect
+
+    def guarded_connect(database, *args, **kwargs):
+        if targets_demo_db(database):
+            raise RuntimeError("test suite attempted to open the real demo database; refused")
+        return real_connect(database, *args, **kwargs)
+
+    safe_url = f"sqlite:///{(tmp_path_factory.mktemp('guard') / 'default.db').as_posix()}"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sqlite3, "connect", guarded_connect)
+        mp.setattr(sqlite3.dbapi2, "connect", guarded_connect)
+        # Any code path that falls back to get_settings() gets a throwaway database, not the demo one.
+        mp.setenv("VEILCARE_DATABASE_URL", safe_url)
+        yield
+    assert _demo_fingerprint() == before, "the demo database changed during the test run"

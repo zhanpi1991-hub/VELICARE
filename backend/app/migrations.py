@@ -1,0 +1,531 @@
+"""Schema versioning for VEILCARE (Phase E2.1). SQLite only (E2 decision Q11).
+
+What this module guarantees:
+* Startup (`ensure_schema`) creates a brand-new database from the migrations, and otherwise only
+  READS: a database that is not exactly at the code's head revision makes startup refuse, with
+  the next step to take. Startup never upgrades, stamps or adopts an existing database.
+* Writes to an existing database happen only through the explicit, confirmed commands in
+  `app.db_admin` (adopt-baseline, upgrade), each preceded by a verified backup.
+* Every inspection of an existing database opens it read-only (`mode=ro`).
+* Messages name a database by file name only, never by full path.
+
+See docs/architecture/E2_1_IMPLEMENTATION_PLAN.md and docs/architecture/E2_OPERATIONS.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import tempfile
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.pool import NullPool
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+MIGRATIONS_DIR = BACKEND_DIR / "migrations"
+BASELINE_REVISION = "0001_baseline"
+VERSION_TABLE = "alembic_version"
+BUSY_TIMEOUT_MS = 5000
+OPERATIONS_DOC = "docs/architecture/E2_OPERATIONS.md"
+
+
+class SchemaError(RuntimeError):
+    """A database is not in a state this code can use, or a command refused to act.
+
+    `code` is stable for tests and tooling; `next_action` tells the operator what to do."""
+
+    def __init__(self, code: str, message: str, next_action: str):
+        self.code = code
+        self.next_action = next_action
+        super().__init__(f"[{code}] {message} Next step: {next_action}")
+
+
+# ---------------------------------------------------------------------------------------------
+# Paths and connections
+# ---------------------------------------------------------------------------------------------
+
+
+def sqlite_path(database_url: str) -> Path:
+    """The database file behind a `sqlite:///` URL. Anything else is refused."""
+    try:
+        url = make_url(database_url)
+    except Exception:
+        raise SchemaError("unsupported_database", "The database URL could not be parsed.",
+                          "Set VEILCARE_DATABASE_URL to a sqlite:/// file URL.") from None
+    if url.get_backend_name() != "sqlite":
+        raise SchemaError("unsupported_database",
+                          "Only SQLite is supported (E2 decision Q11); PostgreSQL and other engines are untested.",
+                          "Set VEILCARE_DATABASE_URL to a sqlite:/// file URL.")
+    database = url.database or ""
+    if not database or database == ":memory:" or database.startswith("file:") or url.query:
+        raise SchemaError("unsupported_database",
+                          "In-memory, URI-style or parameterised SQLite URLs cannot be version-checked.",
+                          "Use a plain sqlite:///path/to/file.db URL.")
+    return Path(database).resolve()
+
+
+def display_name(path: Path) -> str:
+    return path.name
+
+
+def read_only_connection(path: Path) -> sqlite3.Connection:
+    """Open an EXISTING database read-only. SQLite refuses every write on this connection."""
+    if not path.is_file():
+        raise SchemaError("database_missing", f"Database '{display_name(path)}' does not exist.",
+                          "Check VEILCARE_DATABASE_URL.")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def migration_engine(database_url: str, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> Engine:
+    """Engine used only to run migrations and stamps (never by the web application).
+
+    * the driver's legacy transaction handling is switched off and every transaction starts with
+      `BEGIN IMMEDIATE`, so DDL is transactional and the write lock is taken up front;
+    * foreign-key enforcement is OFF while migrating (see migrations/env.py); integrity is checked
+      explicitly after every revision step instead (`check_foreign_keys_after_step`)."""
+    sqlite_path(database_url)  # refuse anything but a plain SQLite file
+    timeout_ms = int(busy_timeout_ms)
+    engine = create_engine(
+        database_url,
+        poolclass=NullPool,
+        connect_args={"check_same_thread": False, "timeout": timeout_ms / 1000},
+    )
+
+    @event.listens_for(engine, "connect")
+    def _on_connect(dbapi_connection, _record):
+        dbapi_connection.isolation_level = None
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+        cursor.close()
+
+    @event.listens_for(engine, "begin")
+    def _on_begin(connection):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
+
+
+def check_foreign_keys_after_step(*, ctx, step, heads, run_args) -> None:
+    """Alembic `on_version_apply` hook: runs inside the migration transaction, after each step.
+    Enabling enforcement does not check rows already stored, so this explicit check is what
+    keeps a migration from leaving dangling references."""
+    rows = ctx.connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+    if rows:
+        tables = sorted({r[0] for r in rows})
+        raise SchemaError(
+            "foreign_key_violation",
+            f"Revision step {step} would leave {len(rows)} foreign-key violation(s) in {', '.join(tables)}; "
+            "the whole run was rolled back.",
+            "Fix the migration (or the data, with an approved procedure) and run it again.",
+        )
+
+
+def alembic_config(database_url: str, *, script_location: Path | None = None,
+                   busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> Config:
+    cfg = Config()
+    cfg.set_main_option("script_location", str(script_location or MIGRATIONS_DIR).replace("%", "%%"))
+    cfg.attributes["veilcare_database_url"] = database_url
+    cfg.attributes["veilcare_busy_timeout_ms"] = busy_timeout_ms
+    return cfg
+
+
+def _script(script_location: Path | None = None) -> ScriptDirectory:
+    cfg = Config()
+    cfg.set_main_option("script_location", str(script_location or MIGRATIONS_DIR).replace("%", "%%"))
+    return ScriptDirectory.from_config(cfg)
+
+
+def head_revision(script_location: Path | None = None) -> str:
+    heads = _script(script_location).get_heads()
+    if len(heads) != 1:
+        raise SchemaError("migration_heads_invalid", f"Expected one migration head, found {len(heads)}.",
+                          "Merge or fix the migration scripts before starting.")
+    return heads[0]
+
+
+def known_revisions(script_location: Path | None = None) -> set[str]:
+    return {r.revision for r in _script(script_location).walk_revisions()}
+
+
+# ---------------------------------------------------------------------------------------------
+# State inspection (read-only)
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DatabaseState:
+    # missing | empty | unversioned | current | behind | unknown | invalid_version_table
+    kind: str
+    name: str
+    revision: str | None
+    head: str
+
+    @property
+    def fresh(self) -> bool:
+        return self.kind in ("missing", "empty")
+
+
+def user_tables(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+
+
+def inspect_state(database_url: str, *, script_location: Path | None = None) -> DatabaseState:
+    path = sqlite_path(database_url)
+    head = head_revision(script_location)
+    name = display_name(path)
+    if not path.exists():
+        return DatabaseState("missing", name, None, head)
+    if path.stat().st_size == 0:
+        return DatabaseState("empty", name, None, head)
+    try:
+        with closing(read_only_connection(path)) as conn:
+            tables = user_tables(conn)
+            if not tables:
+                return DatabaseState("empty", name, None, head)
+            if VERSION_TABLE not in tables:
+                return DatabaseState("unversioned", name, None, head)
+            rows = [r[0] for r in conn.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
+    except sqlite3.DatabaseError as exc:
+        raise SchemaError("database_unreadable",
+                          f"Database '{name}' could not be read as SQLite ({type(exc).__name__}).",
+                          "Restore it from a verified backup; do not start the backend on it.") from None
+    if len(rows) != 1:
+        return DatabaseState("invalid_version_table", name, None, head)
+    revision = rows[0]
+    if revision == head:
+        kind = "current"
+    elif revision in known_revisions(script_location):
+        kind = "behind"
+    else:
+        kind = "unknown"
+    return DatabaseState(kind, name, revision, head)
+
+
+def refusal_for(state: DatabaseState) -> SchemaError | None:
+    """The error startup raises for `state`, or None if the backend may start."""
+    if state.kind == "current" or state.fresh:
+        return None
+    if state.kind == "unversioned":
+        return SchemaError(
+            "database_not_adopted",
+            f"Database '{state.name}' was created before schema migrations and has no schema version. "
+            "The backend will not start on it, and has not changed it.",
+            "Stop the backend, then run `python -m app.db_admin adopt-baseline` to check it, and "
+            f"`python -m app.db_admin adopt-baseline --confirm` to back it up and adopt it ({OPERATIONS_DOC}).",
+        )
+    if state.kind == "behind":
+        return SchemaError(
+            "database_behind",
+            f"Database '{state.name}' is at revision {state.revision}; this code needs {state.head}. "
+            "The backend never upgrades a database by itself.",
+            f"Stop the backend and run `python -m app.db_admin upgrade --confirm` ({OPERATIONS_DOC}).",
+        )
+    if state.kind == "unknown":
+        return SchemaError(
+            "database_revision_unknown",
+            f"Database '{state.name}' is at revision {state.revision}, which this code does not know "
+            "(it may have been upgraded by newer code).",
+            "Run the code version that matches the database, or restore the backup taken before the upgrade.",
+        )
+    return SchemaError(
+        "version_table_invalid",
+        f"Database '{state.name}' has a malformed {VERSION_TABLE} table (it must hold exactly one row).",
+        "Restore it from a verified backup; do not edit the version table by hand.",
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------------------------
+
+
+def upgrade_database(database_url: str, target: str = "head", *, script_location: Path | None = None,
+                     busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> None:
+    """Run migrations up to `target`. Callers decide when this is allowed (see module docstring)."""
+    try:
+        command.upgrade(alembic_config(database_url, script_location=script_location,
+                                       busy_timeout_ms=busy_timeout_ms), target)
+    except OperationalError as exc:
+        raise _locked_or_reraise(exc, sqlite_path(database_url)) from None
+
+
+def ensure_schema(database_url: str, *, script_location: Path | None = None) -> DatabaseState:
+    """Called by the application at startup.
+
+    * missing or empty database -> create it from the migrations (a new database only);
+    * at head -> nothing to do;
+    * anything else -> raise SchemaError; the database is not written to."""
+    state = inspect_state(database_url, script_location=script_location)
+    if state.fresh:
+        upgrade_database(database_url, "head", script_location=script_location)
+        state = inspect_state(database_url, script_location=script_location)
+        if state.kind != "current":  # pragma: no cover - would be a migration bug
+            raise SchemaError("fresh_init_failed", "A new database did not reach the head revision.",
+                              "Delete the new, empty database file and report the problem.")
+        return state
+    error = refusal_for(state)
+    if error:
+        raise error
+    return state
+
+
+# ---------------------------------------------------------------------------------------------
+# Schema comparison, integrity and backups (used by db_admin)
+# ---------------------------------------------------------------------------------------------
+
+
+def _q(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def schema_snapshot(conn: sqlite3.Connection, *, exclude: tuple[str, ...] = (VERSION_TABLE,)) -> dict:
+    """Everything that defines the schema: object SQL text, columns, indexes and foreign keys."""
+    objects = {}
+    for type_, name, table, sql in conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"):
+        if table not in exclude:
+            objects[f"{type_}:{name}"] = sql
+    tables = {}
+    for name in sorted(k.split(":", 1)[1] for k in objects if k.startswith("table:")):
+        indexes = []
+        for row in conn.execute(f"PRAGMA index_list({_q(name)})"):
+            cols = tuple(c[2] for c in conn.execute(f"PRAGMA index_info({_q(row[1])})"))
+            indexes.append((row[1], row[2], row[3], row[4], cols))
+        tables[name] = {
+            "columns": [tuple(r) for r in conn.execute(f"PRAGMA table_info({_q(name)})")],
+            "indexes": sorted(indexes),
+            "foreign_keys": sorted(tuple(r) for r in conn.execute(f"PRAGMA foreign_key_list({_q(name)})")),
+        }
+    return {"objects": objects, "tables": tables}
+
+
+def diff_snapshots(expected: dict, actual: dict) -> list[str]:
+    """Human-readable differences (names only, never data)."""
+    out = []
+    exp_o, act_o = expected["objects"], actual["objects"]
+    for key in sorted(set(exp_o) - set(act_o)):
+        out.append(f"missing {key.replace(':', ' ')}")
+    for key in sorted(set(act_o) - set(exp_o)):
+        out.append(f"unexpected {key.replace(':', ' ')}")
+    for key in sorted(set(exp_o) & set(act_o)):
+        if exp_o[key] != act_o[key]:
+            out.append(f"different definition of {key.replace(':', ' ')}")
+    for table in sorted(set(expected["tables"]) & set(actual["tables"])):
+        for part in ("columns", "indexes", "foreign_keys"):
+            if expected["tables"][table][part] != actual["tables"][table][part]:
+                out.append(f"different {part.replace('_', ' ')} in table {table}")
+    return out
+
+
+def baseline_snapshot(script_location: Path | None = None) -> dict:
+    """Schema of `0001_baseline`, built in a throwaway database outside the project."""
+    with tempfile.TemporaryDirectory(prefix="veilcare-baseline-") as tmp:
+        path = Path(tmp) / "baseline.db"
+        upgrade_database(f"sqlite:///{path.as_posix()}", BASELINE_REVISION, script_location=script_location)
+        with closing(read_only_connection(path)) as conn:
+            return schema_snapshot(conn)
+
+
+def foreign_key_violations(conn: sqlite3.Connection) -> list[tuple[str, int | None, str]]:
+    """(table, rowid, referenced table) for every violation. Never row contents."""
+    return [(r[0], r[1], r[2]) for r in conn.execute("PRAGMA foreign_key_check")]
+
+
+def row_counts(conn: sqlite3.Connection, *, exclude: tuple[str, ...] = (VERSION_TABLE,)) -> dict[str, int]:
+    return {t: conn.execute(f"SELECT count(*) FROM {_q(t)}").fetchone()[0]
+            for t in user_tables(conn) if t not in exclude}
+
+
+@dataclass
+class PreflightReport:
+    name: str
+    integrity_ok: bool
+    integrity_detail: str
+    fk_violations: list[tuple[str, int | None, str]] = field(default_factory=list)
+    schema_differences: list[str] = field(default_factory=list)
+    row_counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.integrity_ok and not self.fk_violations and not self.schema_differences
+
+    def problems(self) -> list[str]:
+        out = []
+        if not self.integrity_ok:
+            out.append(f"integrity check failed ({self.integrity_detail})")
+        if self.fk_violations:
+            by_table: dict[str, int] = {}
+            for table, _rowid, _parent in self.fk_violations:
+                by_table[table] = by_table.get(table, 0) + 1
+            out.append("foreign-key violations: " + ", ".join(f"{t} ({n})" for t, n in sorted(by_table.items())))
+        out.extend(f"schema: {d}" for d in self.schema_differences)
+        return out
+
+
+def preflight(database_url: str, *, script_location: Path | None = None) -> PreflightReport:
+    """Read-only checks before adoption. Writes nothing; repairs nothing."""
+    path = sqlite_path(database_url)
+    name = display_name(path)
+    expected = baseline_snapshot(script_location)
+    try:
+        with closing(read_only_connection(path)) as conn:
+            result = conn.execute("PRAGMA integrity_check").fetchall()
+            integrity_ok = result == [("ok",)]
+            detail = "ok" if integrity_ok else f"{len(result)} problem(s) reported"
+            if not integrity_ok:
+                return PreflightReport(name, False, detail)
+            return PreflightReport(
+                name, True, detail,
+                fk_violations=foreign_key_violations(conn),
+                schema_differences=diff_snapshots(expected, schema_snapshot(conn)),
+                row_counts=row_counts(conn),
+            )
+    except sqlite3.DatabaseError as exc:
+        return PreflightReport(name, False, f"unreadable: {type(exc).__name__}")
+
+
+@dataclass(frozen=True)
+class BackupRecord:
+    file_name: str
+    sha256: str
+    row_counts: dict[str, int]
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def backup_database(database_url: str, *, label: str) -> BackupRecord:
+    """Consistent, verified copy into `<db folder>/backups/`. Never overwrites a file.
+    Reads the source through a read-only connection."""
+    path = sqlite_path(database_url)
+    name = display_name(path)
+    if not path.is_file():
+        raise SchemaError("database_missing", f"Database '{name}' does not exist; there is nothing to back up.",
+                          "Check VEILCARE_DATABASE_URL.")
+    backups = path.parent / "backups"
+    dest: Path | None = None
+    created = False  # only a file this call created may be removed on failure
+    try:
+        backups.mkdir(exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        dest = backups / f"{path.stem}-{stamp}-{label}.db"
+        with dest.open("xb"):
+            pass  # claim the name; fails if it already exists, and an existing backup is never touched
+        created = True
+        with closing(read_only_connection(path)) as src, closing(sqlite3.connect(dest)) as dst:
+            src.backup(dst)
+            source_counts = row_counts(src)
+        with closing(read_only_connection(dest)) as check:
+            ok = (check.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+                  and not foreign_key_violations(check) and row_counts(check) == source_counts)
+        if not ok:
+            raise RuntimeError("backup verification failed")
+        record = BackupRecord(dest.name, _sha256(dest), source_counts)
+        with (backups / "manifest.txt").open("a", encoding="utf-8", newline="\n") as manifest:
+            manifest.write(f"{stamp}\t{record.file_name}\tsha256={record.sha256}\tsource={name}\t"
+                           f"label={label}\trows={sum(source_counts.values())}\n")
+        return record
+    except BaseException as exc:
+        if created and dest is not None and dest.exists():
+            dest.unlink()  # our own incomplete copy; the source was never written to
+        if isinstance(exc, SchemaError) or not isinstance(exc, Exception):
+            raise
+        raise SchemaError("backup_failed",
+                          f"Could not create a verified backup of '{name}' ({type(exc).__name__}). Nothing was changed.",
+                          "Make sure the database folder is writable and has free space, then retry.") from None
+
+
+def _locked_or_reraise(exc: OperationalError, path: Path) -> SchemaError:
+    """Explain an SQLite operational error from a migration or stamp run. The run's transaction
+    was rolled back, so the database is as it was before the command."""
+    text = str(exc.orig).lower() if exc.orig is not None else str(exc).lower()
+    if "locked" in text or "busy" in text:
+        return SchemaError("database_locked",
+                           f"Database '{display_name(path)}' is in use by another process. Nothing was changed.",
+                           "Stop the backend (and any other program using the database), then retry.")
+    if "unable to open" in text:
+        return SchemaError("database_unavailable",
+                           f"Database '{display_name(path)}' could not be opened or created.",
+                           "Check that the folder in VEILCARE_DATABASE_URL exists and is writable.")
+    return SchemaError("migration_failed",
+                       f"A migration on '{display_name(path)}' failed ({type(exc.orig or exc).__name__}); "
+                       "its transaction was rolled back.",
+                       "Run `python -m app.db_admin status`, and report the problem before retrying.")
+
+
+@dataclass(frozen=True)
+class AdoptionResult:
+    name: str
+    performed: bool
+    report: PreflightReport
+    backup: BackupRecord | None = None
+
+
+def adopt_baseline(database_url: str, *, confirm: bool, script_location: Path | None = None,
+                   busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> AdoptionResult:
+    """Mark an existing, pre-migration database as being at `0001_baseline`.
+
+    Without `confirm` this is a read-only dry run. With `confirm`: verified backup, then one
+    `BEGIN IMMEDIATE` transaction that creates `alembic_version` with one row, then read-only
+    verification. No existing table or row is created, altered or deleted."""
+    path = sqlite_path(database_url)
+    name = display_name(path)
+    state = inspect_state(database_url, script_location=script_location)
+    if state.fresh:
+        raise SchemaError("nothing_to_adopt", f"Database '{name}' does not exist or has no tables.",
+                          "Start the backend: it creates a new database from the migrations.")
+    if state.kind != "unversioned":
+        raise SchemaError("already_versioned",
+                          f"Database '{name}' already has a schema version ({state.revision or 'malformed'}).",
+                          "Run `python -m app.db_admin status` to see what it needs.")
+    report = preflight(database_url, script_location=script_location)
+    if not report.ok:
+        raise SchemaError("adoption_preflight_failed",
+                          f"Database '{name}' cannot be adopted: " + "; ".join(report.problems()) + ". Nothing was changed.",
+                          "Investigate these problems first; adoption never repairs data or schema.")
+    if not confirm:
+        return AdoptionResult(name, False, report)
+
+    with closing(read_only_connection(path)) as conn:
+        before = schema_snapshot(conn)
+    backup = backup_database(database_url, label="pre-adoption")
+    try:
+        command.stamp(alembic_config(database_url, script_location=script_location,
+                                     busy_timeout_ms=busy_timeout_ms), BASELINE_REVISION)
+    except OperationalError as exc:
+        raise _locked_or_reraise(exc, path) from None
+
+    with closing(read_only_connection(path)) as conn:
+        revision = [r[0] for r in conn.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
+        problems = []
+        if revision != [BASELINE_REVISION]:
+            problems.append("version row missing or wrong")
+        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            problems.append("integrity check failed")
+        if row_counts(conn) != backup.row_counts:
+            problems.append("row counts changed")
+        if diff_snapshots(before, schema_snapshot(conn)):
+            problems.append("existing schema changed")
+    if problems:  # pragma: no cover - would mean stamping touched existing tables
+        raise SchemaError("adoption_verification_failed",
+                          f"Adoption of '{name}' could not be verified: {', '.join(problems)}.",
+                          f"Stop, keep the backup {backup.file_name}, and restore it ({OPERATIONS_DOC}).")
+    return AdoptionResult(name, True, report, backup)
