@@ -189,3 +189,69 @@ def test_only_one_new_route(client):
     new = {p for p in paths if "verification" in p}
     assert new == {"/api/donations/intents/{intent_id}/verification/recheck"}
     assert not any("operator" in p and "review" in p for p in paths)
+
+
+# --- E2.2: stable error codes for operator decisions and storage ---------------------------------
+
+
+@pytest.mark.parametrize("error, status", [
+    ("OutputClaimsUnavailable", 409),
+    ("OutputIdentityRequired", 409),
+    ("VerificationBusy", 503),
+    ("VerificationStoreUnavailable", 503),
+])
+def test_e22_errors_map_to_stable_codes(client_factory, error, status):
+    import app.services.verification.service as service_mod
+
+    exc_type = getattr(service_mod, error)
+
+    class Raising:
+        def recheck(self, intent_id, trigger):
+            raise exc_type()
+
+    with client_factory(wallet_verification_enabled=True) as c:
+        intent = create(c)
+        c.app.state.verification_service = Raising()
+        r = recheck(c, intent)
+    assert r.status_code == status
+    assert r.json()["detail"]["code"] == exc_type.code
+
+
+def test_invalid_idempotency_key_maps_to_422(client_factory):
+    from app.services.verification.service import IdempotencyKeyInvalid
+
+    class Raising:
+        def recheck(self, intent_id, trigger):
+            raise IdempotencyKeyInvalid("low_entropy")
+
+    with client_factory(wallet_verification_enabled=True) as c:
+        intent = create(c)
+        c.app.state.verification_service = Raising()
+        r = recheck(c, intent)
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "idempotency_key_invalid"
+    assert "low_entropy" not in r.text  # the reason stays server-side; the generic message is used
+
+
+def test_sql_backed_service_through_the_api(client_factory, tmp_path):
+    """The endpoint works unchanged with the SQL store on a temporary synthetic database."""
+    from pathlib import Path
+
+    from tests.verification_sql import make_sql_store
+
+    with client_factory(wallet_verification_enabled=True) as c:
+        intent = create(c)
+        url = c.app.state.settings.database_url
+        reader = FakeReader()
+        db_path = Path(url.removeprefix("sqlite:///"))
+        store = make_sql_store(db_path)
+        try:
+            # The created intent is testnet_manual, so the service must refuse it; the SQL store
+            # is reached only through the service and writes nothing.
+            c.app.state.verification_service = VerificationService(
+                reader=reader, intents=SqlIntentSource(session_factory()), store=store,
+                config=ServiceConfig(enabled=True))
+            r = recheck(c, intent)
+            assert r.status_code == 409 and r.json()["detail"]["code"] == "not_wallet_verified_mode"
+            assert reader.calls == [] and store.records == {}
+        finally:
+            store.dispose()

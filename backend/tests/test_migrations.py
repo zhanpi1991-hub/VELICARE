@@ -44,6 +44,17 @@ FROZEN_BASELINE_DDL = {
     "presentation_challenges": "3aef65213ad1f5aa89bed778f845782cece44844d4caef0a33652297e63a8e9a",
 }
 
+# Phase E2.2: SHA-256 of the objects revision 0002_verification_state creates (frozen with it).
+VERIFICATION_REVISION = "0002_verification_state"
+FROZEN_0002_DDL = {
+    "donation_verifications": "5c0e5b769766797ec07ea416035a71a764b153c2b225f34b73df53de09331871",
+    "tg_dv_created_height_fixed": "0897f3860882f862424e6980cc2a74165e4aec7999f8c1f3d0eff10da4ae804c",
+    "verification_attempts": "39128cb64c220a0f69d9b538febd848db1aa95290b0909c34ac3bcfca70733d1",
+    "verification_events": "d3374e10d6cb1b285902e687c72ab1ff85d65c9e9f79a2b532cd1d4f8b0f3ad5",
+    "verification_operator_requests": "c6c0f727673c8902d8541b5bd0030dcdb047e0b2163eaebe59c9741a3973b713",
+}
+HEAD = m.head_revision()
+
 
 # --- helpers -----------------------------------------------------------------------------------
 
@@ -119,26 +130,31 @@ def legacy_db(tmp_path) -> Path:
 
 
 def script_dir_with(tmp_path: Path, revisions: dict[str, str]) -> Path:
-    """A copy of the real migrations folder plus test-only revisions (never shipped)."""
+    """A copy of the real migrations folder plus test-only revisions (never shipped). In a
+    revision body, `__HEAD__` stands for the real head, so test revisions always chain onto it."""
     target = tmp_path / "migrations_copy"
     shutil.copytree(m.MIGRATIONS_DIR, target, ignore=shutil.ignore_patterns("__pycache__"))
     for name, body in revisions.items():
-        (target / "versions" / f"{name}.py").write_text(textwrap.dedent(body), encoding="utf-8")
+        body = textwrap.dedent(body).replace("__HEAD__", HEAD)
+        (target / "versions" / f"{name}.py").write_text(body, encoding="utf-8")
     return target
 
 
 # --- baseline and fresh databases -----------------------------------------------------------
 
 
-def test_head_is_baseline_and_single():
-    assert m.head_revision() == m.BASELINE_REVISION
-    assert m.known_revisions() == {m.BASELINE_REVISION}
+def test_head_is_single_and_known():
+    assert m.head_revision() == VERIFICATION_REVISION
+    assert m.known_revisions() == {m.BASELINE_REVISION, VERIFICATION_REVISION}
 
 
 def test_baseline_ddl_is_frozen(fresh_db):
     with closing(ro(fresh_db)) as c:
-        ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name != 'alembic_version'"))
-    assert {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()} == FROZEN_BASELINE_DDL
+        ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table','trigger') "
+                             "AND name != 'alembic_version'"))
+    hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
+    assert {n: h for n, h in hashes.items() if n in FROZEN_BASELINE_DDL} == FROZEN_BASELINE_DDL
+    assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL
 
 
 def test_fresh_migration_schema_equals_create_all(tmp_path, fresh_db):
@@ -160,7 +176,7 @@ def test_compare_metadata_reports_no_drift(fresh_db):
 
 
 def test_fresh_database_is_versioned_at_head(fresh_db):
-    assert version_rows(fresh_db) == [m.BASELINE_REVISION]
+    assert version_rows(fresh_db) == [HEAD]
     state = m.inspect_state(url_for(fresh_db))
     assert state.kind == "current" and state.revision == state.head
 
@@ -188,7 +204,7 @@ def test_app_starts_and_seeds_on_fresh_database(tmp_path):
     with TestClient(create_app(make_settings(tmp_path))) as client:
         assert client.get("/api/health").json()["status"] == "ok"
         assert len(client.get("/api/campaigns").json()) > 0
-    assert version_rows(tmp_path / "test.db") == [m.BASELINE_REVISION]
+    assert version_rows(tmp_path / "test.db") == [HEAD]
 
 
 def test_baseline_cannot_be_downgraded(fresh_db):
@@ -196,8 +212,9 @@ def test_baseline_cannot_be_downgraded(fresh_db):
 
     with pytest.raises(RuntimeError, match="cannot be downgraded"):
         command.downgrade(m.alembic_config(url_for(fresh_db)), "base")
-    assert version_rows(fresh_db) == [m.BASELINE_REVISION]
-    assert len(tables(fresh_db)) == 8
+    # one transaction for the whole run: 0002's (empty) tables were not dropped either
+    assert version_rows(fresh_db) == [HEAD]
+    assert len(tables(fresh_db)) == 12
 
 
 # --- startup enforcement ---------------------------------------------------------------------
@@ -217,9 +234,9 @@ def test_startup_refuses_unversioned_database_without_writing(tmp_path, legacy_d
 
 
 def test_startup_refuses_database_behind_head(tmp_path, fresh_db):
-    scripts = script_dir_with(tmp_path, {"0002_test_noop": '''
-        revision = "0002_test_noop"
-        down_revision = "0001_baseline"
+    scripts = script_dir_with(tmp_path, {"9001_test_noop": '''
+        revision = "9001_test_noop"
+        down_revision = "__HEAD__"
         def upgrade():
             pass
         def downgrade():
@@ -307,7 +324,14 @@ def test_adoption_backs_up_stamps_and_preserves_data(tmp_path, legacy_db):
         assert m.VERSION_TABLE not in m.user_tables(c) and m.row_counts(c) == counts_before
     manifest = (legacy_db.parent / "backups" / "manifest.txt").read_text(encoding="utf-8")
     assert result.backup.file_name in manifest and str(tmp_path) not in manifest
-    # and the backend now starts on it
+    # adopted at the baseline, it is now behind the code: startup refuses until it is upgraded
+    with pytest.raises(m.SchemaError) as exc:
+        with TestClient(create_app(make_settings(tmp_path, database_url=url_for(legacy_db)))):
+            pass
+    assert exc.value.code == "database_behind"
+    m.upgrade_database(url_for(legacy_db), "head")
+    with closing(ro(legacy_db)) as c:
+        assert m.row_counts(c) == counts_before | {t: 0 for t in FROZEN_0002_DDL if not t.startswith("tg_")}
     with TestClient(create_app(make_settings(tmp_path, database_url=url_for(legacy_db)))) as client:
         assert client.get("/api/health").status_code == 200
 
@@ -483,8 +507,8 @@ BATCH_REVISION = '''
     import sqlalchemy as sa
     from alembic import op
 
-    revision = "0002_test_batch"
-    down_revision = "0001_baseline"
+    revision = "9001_test_batch"
+    down_revision = "__HEAD__"
 
     def upgrade():
         with op.batch_alter_table("donation_intents", recreate="always") as batch:
@@ -509,12 +533,12 @@ def _adopted_synthetic(tmp_path: Path, scripts: Path) -> Path:
 
 
 def test_batch_mode_recreates_table_and_keeps_constraints(tmp_path):
-    scripts = script_dir_with(tmp_path, {"0002_test_batch": BATCH_REVISION})
+    scripts = script_dir_with(tmp_path, {"9001_test_batch": BATCH_REVISION})
     path = _adopted_synthetic(tmp_path, scripts)
     with closing(ro(path)) as c:
         rows_before = c.execute("SELECT * FROM donation_intents").fetchall()
     m.upgrade_database(url_for(path), "head", script_location=scripts)
-    assert version_rows(path) == ["0002_test_batch"]
+    assert version_rows(path) == ["9001_test_batch"]
     with closing(ro(path)) as c:
         assert c.execute("SELECT * FROM donation_intents").fetchall() == rows_before
         assert m.foreign_key_violations(c) == []
@@ -541,7 +565,7 @@ def test_batch_mode_recreates_table_and_keeps_constraints(tmp_path):
 def test_batch_revision_downgrades_cleanly(tmp_path):
     from alembic import command
 
-    scripts = script_dir_with(tmp_path, {"0002_test_batch": BATCH_REVISION})
+    scripts = script_dir_with(tmp_path, {"9001_test_batch": BATCH_REVISION})
     path = _adopted_synthetic(tmp_path, scripts)
     with closing(ro(path)) as c:
         before = m.schema_snapshot(c)
@@ -559,11 +583,11 @@ def test_batch_revision_downgrades_cleanly(tmp_path):
 
 
 def test_revision_leaving_foreign_key_violation_is_rolled_back(tmp_path):
-    scripts = script_dir_with(tmp_path, {"0002_test_orphan": '''
+    scripts = script_dir_with(tmp_path, {"9001_test_orphan": '''
         import sqlalchemy as sa
         from alembic import op
-        revision = "0002_test_orphan"
-        down_revision = "0001_baseline"
+        revision = "9001_test_orphan"
+        down_revision = "__HEAD__"
         def upgrade():
             op.create_table("test_marker", sa.Column("id", sa.Integer, primary_key=True))
             op.execute("INSERT INTO campaign_updates (campaign_id, date, kind, title, body, is_demo) "
@@ -584,11 +608,11 @@ def test_revision_leaving_foreign_key_violation_is_rolled_back(tmp_path):
 
 
 def test_failing_revision_rolls_back_its_ddl(tmp_path):
-    scripts = script_dir_with(tmp_path, {"0002_test_fails": '''
+    scripts = script_dir_with(tmp_path, {"9001_test_fails": '''
         import sqlalchemy as sa
         from alembic import op
-        revision = "0002_test_fails"
-        down_revision = "0001_baseline"
+        revision = "9001_test_fails"
+        down_revision = "__HEAD__"
         def upgrade():
             op.create_table("test_half_done", sa.Column("id", sa.Integer, primary_key=True))
             op.add_column("campaigns", sa.Column("test_extra", sa.Text))
@@ -641,14 +665,16 @@ def test_admin_adopt_then_upgrade_and_refusals(capsys, legacy_db):
     code, out = run_admin(capsys, "adopt-baseline", "--confirm", url=url_for(legacy_db))
     assert code == 1 and "REFUSED [already_versioned]" in out
     code, out = run_admin(capsys, "upgrade", "--confirm", url=url_for(legacy_db))
+    assert code == 0 and f"from 0001_baseline to {HEAD}" in out
+    code, out = run_admin(capsys, "upgrade", "--confirm", url=url_for(legacy_db))
     assert code == 0 and "Nothing to do" in out
     assert str(legacy_db.parent) not in out
 
 
 def test_admin_upgrade_applies_pending_revision_after_backup(capsys, tmp_path, fresh_db, monkeypatch):
-    scripts = script_dir_with(tmp_path, {"0002_test_noop": '''
-        revision = "0002_test_noop"
-        down_revision = "0001_baseline"
+    scripts = script_dir_with(tmp_path, {"9001_test_noop": '''
+        revision = "9001_test_noop"
+        down_revision = "__HEAD__"
         def upgrade():
             pass
         def downgrade():
@@ -656,11 +682,11 @@ def test_admin_upgrade_applies_pending_revision_after_backup(capsys, tmp_path, f
     '''})
     monkeypatch.setattr(m, "MIGRATIONS_DIR", scripts)
     code, out = run_admin(capsys, "upgrade", url=url_for(fresh_db))
-    assert code == 0 and "would back it up" in out and version_rows(fresh_db) == [m.BASELINE_REVISION]
+    assert code == 0 and "would back it up" in out and version_rows(fresh_db) == [HEAD]
     code, out = run_admin(capsys, "upgrade", "--confirm", url=url_for(fresh_db))
-    assert code == 0 and "to 0002_test_noop" in out
-    assert version_rows(fresh_db) == ["0002_test_noop"]
-    assert any((fresh_db.parent / "backups").glob("fresh-*-pre-upgrade-0001_baseline.db"))
+    assert code == 0 and "to 9001_test_noop" in out
+    assert version_rows(fresh_db) == ["9001_test_noop"]
+    assert any((fresh_db.parent / "backups").glob(f"fresh-*-pre-upgrade-{HEAD}.db"))
 
 
 def test_admin_rejects_unknown_command(capsys):

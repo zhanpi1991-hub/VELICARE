@@ -6,6 +6,13 @@
     python -m app.db_admin adopt-baseline            read-only dry run of adoption
     python -m app.db_admin adopt-baseline --confirm  backup, then mark as 0001_baseline
     python -m app.db_admin upgrade --confirm         backup, then apply pending migrations
+    python -m app.db_admin downgrade --to REV        read-only dry run of a downgrade (E2.2)
+    python -m app.db_admin downgrade --to REV --confirm
+                                                     backup, then undo migrations down to REV;
+                                                     refused if any table it would drop has rows
+    python -m app.db_admin prune-verification        read-only: list prunable verification attempts
+    python -m app.db_admin prune-verification --confirm --digest D
+                                                     backup, then delete exactly that selection
 
 The database is the one the backend uses (VEILCARE_DATABASE_URL, default backend/.data/veilcare.db).
 Commands that write anything require --confirm; without it they explain what they would do and
@@ -109,15 +116,72 @@ def _upgrade(url: str, confirm: bool) -> int:
     return EXIT_OK
 
 
+def _downgrade(url: str, target: str | None, confirm: bool) -> int:
+    if not target:
+        _say("downgrade needs --to <revision>, e.g. --to 0001_baseline.")
+        return EXIT_USAGE
+    result = m.downgrade_database(url, target, confirm=confirm)
+    plan = result.plan
+    if not plan.steps:
+        _say(f"database: {plan.name} is already at {plan.target}. Nothing to do.")
+        return EXIT_OK
+    if not result.performed:
+        _say(f"database: {plan.name} is at {plan.current}; would undo {', '.join(plan.steps)} to reach {plan.target}.")
+        _say(f"tables that would be dropped (all empty, checked): {', '.join(plan.tables)}")
+        _say("Nothing was changed. Stop the backend, then re-run with --confirm. A verified backup is made first.")
+        return EXIT_OK
+    _say(f"backup: {result.backup.file_name} (sha256 {result.backup.sha256})")
+    _say(f"downgraded {plan.name} from {plan.current} to {plan.target}; dropped empty tables: {', '.join(plan.tables)}; "
+         "all other tables and rows unchanged (verified).")
+    return EXIT_OK
+
+
+def _prune(url: str, confirm: bool, digest: str | None) -> int:
+    from .services.verification.retention import prune_verification
+
+    if digest is not None and not confirm:
+        _say("--digest is only used with --confirm. Run without either option for the dry run.")
+        return EXIT_USAGE
+    result = prune_verification(url, confirm=confirm, digest=digest)
+    sel = result.selection
+    if result.performed:
+        _say(f"backup: {result.backup.file_name} (sha256 {result.backup.sha256})")
+        _say(f"deleted {result.deleted} verification attempt(s) from {sel.name}; "
+             f"verification events kept: {result.events_kept}; operator requests kept: {result.operator_requests_kept}.")
+        return EXIT_OK
+    _say(f"database: {sel.name}")
+    _say(f"policy: unchanged attempts finished (or superseded) before {sel.cutoff.isoformat()} on intents that are "
+         "confirmed or expired, not referenced by their record and with nothing in flight.")
+    _say(f"attempts: {sel.total_attempts}; eligible for deletion: {len(sel.attempt_ids)}")
+    for attempt_id in sel.attempt_ids:
+        _say(f"  attempt {attempt_id}")
+    if not sel.attempt_ids:
+        _say("Nothing to prune. Nothing was changed.")
+        return EXIT_OK
+    _say(f"selection digest: {sel.digest}")
+    _say("Nothing was changed. Verification events and operator requests are never deleted. To delete exactly "
+         "this selection: stop the backend, then re-run with --confirm --digest <selection digest>.")
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None, *, database_url: str | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m app.db_admin", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["status", "check", "backup", "adopt-baseline", "upgrade"])
+    parser.add_argument("command", choices=["status", "check", "backup", "adopt-baseline", "upgrade",
+                                            "downgrade", "prune-verification"])
     parser.add_argument("--confirm", action="store_true", help="actually perform a command that writes")
+    parser.add_argument("--to", dest="target", help="downgrade: the revision to go back to")
+    parser.add_argument("--digest", help="prune-verification --confirm: the selection digest of the dry run")
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return EXIT_USAGE if exc.code else EXIT_OK
+    if args.target is not None and args.command != "downgrade":
+        _say("--to is only used with downgrade.")
+        return EXIT_USAGE
+    if args.digest is not None and args.command != "prune-verification":
+        _say("--digest is only used with prune-verification.")
+        return EXIT_USAGE
     if database_url is None:
         from .config import get_settings
 
@@ -131,6 +195,10 @@ def main(argv: list[str] | None = None, *, database_url: str | None = None) -> i
             return _backup(database_url, args.confirm)
         if args.command == "adopt-baseline":
             return _adopt(database_url, args.confirm)
+        if args.command == "downgrade":
+            return _downgrade(database_url, args.target, args.confirm)
+        if args.command == "prune-verification":
+            return _prune(database_url, args.confirm, args.digest)
         return _upgrade(database_url, args.confirm)
     except m.SchemaError as exc:
         _say(f"REFUSED {exc}")

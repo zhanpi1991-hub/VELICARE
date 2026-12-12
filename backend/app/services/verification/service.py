@@ -19,16 +19,20 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from .contract import (
+    MAX_BLOCK_HEIGHT,
+    MAX_OUTPUT_INDEX,
     PINNED_SCHEMA_VERSION,
+    POOL_IRONWOOD,
     ContractError,
     Retry,
     VerificationResult,
     VerifierStatus,
     parse_result,
 )
+from .idempotency import idempotency_key_problem
 from .intents import IntentRecord, IntentSource, reference_memo, utcnow
 from .reader import PriorObservation, ReaderError, ReaderRequest, VerificationReader
-from .state import Actor, VState, check_transition, decide
+from .state import REVIEW_CONFIRMED_MOVED, REVIEW_PAYMENT_MOVED, Actor, VState, check_transition, decide
 from .store import Attempt, AuditEntry, InMemoryVerificationStore, VerificationRecord
 
 TRIGGERS = frozenset({"donor", "operator", "sweep"})
@@ -41,6 +45,9 @@ SERVICE_CODES: dict[str, Retry] = {
     "result_invalid": Retry.OPERATOR,
     "schema_version_unexpected": Retry.OPERATOR,
     "intent_created_height_unknown": Retry.OPERATOR,
+    # Stored, but not a usable block height (corrupt or wrong type). Distinct from the verifier's
+    # own `intent_created_height_invalid`. Never "repaired": an operator must look (fail closed).
+    "intent_created_height_unusable": Retry.OPERATOR,
 }
 
 
@@ -85,6 +92,69 @@ class OutputAlreadyClaimed(VerificationError):
 
 class IdempotencyConflict(VerificationError):
     code = "idempotency_key_reused"
+
+
+class IdempotencyKeyInvalid(VerificationError, ValueError):
+    """The key is not in the format documented in `idempotency.py`. The key is never echoed."""
+
+    code = "idempotency_key_invalid"
+
+    def __init__(self, problem: str):
+        super().__init__(problem)
+        self.problem = problem
+
+
+class OutputIdentityRequired(VerificationError):
+    """Operator acceptance needs one specific, well-formed output identity, seen by the verifier
+    for this intent and not contradicted by its latest result (decision U5). Fails closed."""
+
+    code = "output_identity_required"
+
+
+class OutputClaimsUnavailable(VerificationError):
+    """The store cannot claim an output persistently and atomically with the state change, so an
+    operator may not confirm (clarification 1). The intent stays in review. Until Phase E2.3 this
+    applies to every SQL-backed store."""
+
+    code = "output_claims_unavailable"
+
+
+class VerificationStoreUnavailable(VerificationError):
+    """The verification database cannot be opened or read (missing, not a database, I/O error).
+    Nothing was written. Fails closed: no reader call, no state change."""
+
+    code = "verification_store_unavailable"
+
+
+class VerificationBusy(VerificationError):
+    """The store was locked by another writer or changed underneath the transaction. Nothing
+    was written; retry later."""
+
+    code = "verification_busy"
+
+
+# Review reasons where the verifier has seen more than one candidate payment for the intent: an
+# operator cannot accept "the" payment because there is no single one.
+AMBIGUOUS_REVIEW_REASONS = frozenset({REVIEW_PAYMENT_MOVED, REVIEW_CONFIRMED_MOVED,
+                                      "multiple_outputs_carry_reference"})
+
+
+def acceptable_identity(rec: VerificationRecord) -> bool:
+    """True only if the record names exactly one valid output an operator could accept."""
+    ident = rec.seen_identity
+    if ident is None or not isinstance(ident, tuple) or len(ident) != 3:
+        return False
+    txid, pool, index = ident
+    if not (type(txid) is str and len(txid) == 64 and all(c in "0123456789abcdef" for c in txid)):
+        return False
+    if type(pool) is not int or pool != POOL_IRONWOOD:
+        return False
+    if type(index) is not int or not 0 <= index <= MAX_OUTPUT_INDEX:
+        return False
+    if rec.review_reason in AMBIGUOUS_REVIEW_REASONS:
+        return False
+    last = rec.last_result.output_identity if rec.last_result is not None else None
+    return last is None or last == ident
 
 
 @dataclass(frozen=True)
@@ -144,8 +214,11 @@ class VerificationService:
                 return gate
             attempt = Attempt(self.new_id(), intent_id, trigger, now, rec.version)
             st.attempts[attempt.attempt_id] = attempt
-            if intent.created_height is None:
+            height = intent.created_height
+            if height is None:
                 return self._finish_failure(rec, attempt, "intent_created_height_unknown", now)
+            if type(height) is not int or not 1 <= height <= MAX_BLOCK_HEIGHT:
+                return self._finish_failure(rec, attempt, "intent_created_height_unusable", now)
             rec.in_flight_attempt_id, rec.in_flight_since = attempt.attempt_id, now
             rec.last_attempt_id = attempt.attempt_id
             request = self._request(intent, rec)
@@ -214,6 +287,7 @@ class VerificationService:
             "result_invalid": "result_invalid",
             "schema_version_unexpected": "result_invalid",
             "intent_created_height_unknown": "not_attempted",
+            "intent_created_height_unusable": "not_attempted",
         }.get(code, "reader_error")
         if update_record:
             self._pace(rec, attempt.retry, now, failure=True)
@@ -224,6 +298,7 @@ class VerificationService:
         attempt.finished_at = now
         attempt.status, attempt.reason, attempt.retry = result.status.value, result.reason, result.retry
         attempt.output_identity = result.output_identity
+        attempt.result = result
         stale = (
             not current
             or rec.version != attempt.base_version
@@ -310,8 +385,9 @@ class VerificationService:
             raise VerificationDisabled()
         if type(accept) is not bool or type(expected_version) is not int:
             raise ValueError("invalid operator decision")
-        if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
-            raise ValueError("idempotency key must be 8..128 characters")
+        problem = idempotency_key_problem(idempotency_key)
+        if problem is not None:
+            raise IdempotencyKeyInvalid(problem)
         params = (intent_id, accept, expected_version)
         now = self.clock()
         with self.store.transaction() as st:
@@ -329,11 +405,16 @@ class VerificationService:
                 raise VersionConflict()
             target = VState.CONFIRMED if accept else VState.EXPIRED
             check_transition(rec.state, target, Actor.OPERATOR)
-            if accept and rec.seen_identity is not None:
+            if accept:
+                # Both refusals happen before any write: no claim, no event, and the idempotency
+                # key is not consumed, so the operator can still decline with it.
+                if not acceptable_identity(rec):
+                    raise OutputIdentityRequired()
+                if getattr(self.store, "supports_operator_acceptance", False) is not True:
+                    raise OutputClaimsUnavailable()
                 if not st.claim(rec.seen_identity, intent_id):
                     raise OutputAlreadyClaimed()
                 rec.claimed_identity = rec.seen_identity
-            if accept:
                 rec.confirmation_method = "operator_reviewed"
             # Claims are never released automatically: a declined payment's output stays
             # attached to this intent so no other intent can claim it without an operator.

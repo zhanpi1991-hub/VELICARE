@@ -57,6 +57,9 @@ class Attempt:
     retry: Retry | None = None
     transition: tuple[str, str] | None = None
     output_identity: OutputIdentity | None = None
+    # The full parsed result, when a valid one arrived (E2.2: the SQL store persists its
+    # verified_at, heights, confirmations and schema fingerprint with the attempt).
+    result: VerificationResult | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,11 @@ class InMemoryVerificationStore:
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     persistent = False  # stated explicitly so no caller can mistake this for durable storage
+    # Claims live in this object under the same lock and lifetime as the state they protect, so a
+    # claim and the confirmation it justifies are always kept or lost together. The service lets
+    # an operator accept only on a store that declares this (the SQL store does not before E2.3).
+    # This store is test-only and is never wired into the application.
+    supports_operator_acceptance = True
 
     @contextmanager
     def transaction(self) -> Iterator[InMemoryVerificationStore]:

@@ -1,8 +1,9 @@
 # Phase E1: verification service and state machine
 
-Status: implemented with a **fake reader and in-memory state only**, **disabled by default**.
-This is not payment verification. Nothing in E1 reads a wallet, contacts lightwalletd, persists
-verification state or changes a real donation's status. No real Ironwood payment has been verified.
+Status: implemented with a **fake reader**, **disabled by default**. E1 kept state in memory; E2.2
+added a persistent SQL store for the same service (§12), used only by tests so far.
+This is not payment verification. Nothing reads a wallet, contacts lightwalletd or changes a real
+donation's status. No real Ironwood payment has been verified.
 
 Interface specification: harness `VERIFIER_RESULT_CONTRACT.md`, version 1 (harness commit `ef970c4`).
 Design background: `IRONWOOD_INTEGRATION_DESIGN.md` (Phase 2B-1D). Deviations are listed in §10.
@@ -160,10 +161,13 @@ accepted, service enabled by default, schema not checked, operator version check
 ## 9. Limitations (why this is synthetic, not verification)
 
 * No reader process, no wallet, no lightwalletd, no tip source: `FakeReader` returns scripted text.
-* Verification state, claims, attempts, audit entries and idempotency keys are in memory and lost on
-  restart. With several worker processes each would have its own store.
-* `created_height` is not stored by VEILCARE; `SqlIntentSource` always returns `None`, which the
-  service reports as `intent_created_height_unknown` without calling a reader.
+* In E1, verification state, claims, attempts, audit entries and idempotency keys were in memory
+  and lost on restart. Since E2.2 all of them except claims can be persisted (§12); claims are still
+  volatile and the SQL store is not wired into the application.
+* `created_height` (E2.2): stored in `donation_verifications.created_height`, read by
+  `SqlIntentSource`. No production path records it yet (no trusted tip source); a missing value is
+  `intent_created_height_unknown`, an unusable one `intent_created_height_unusable`, and neither calls
+  a reader.
 * Contract v1 has no wallet scanned height, so the verifier's own `PriorObservation` cannot be
   rebuilt; the service detects disappearance itself. Consequence: a payment seen `pending` before
   expiry and confirmed after it may come back from a real verifier as
@@ -182,7 +186,7 @@ accepted, service enabled by default, schema not checked, operator version check
 | Per-IP rate limit, operator review endpoints | not implemented | E4 scope |
 | Audit to the database chain under `BEGIN IMMEDIATE` | in-memory audit entries | no DB writes in E1 |
 
-## 11. Required for E2
+## 11. Required for E2 (as written for E1; status after E2.2 in §12.6)
 
 1. Schema (needs a migration decision; Alembic is a new dependency requiring approval):
    `verification_state`, `verification_version`, `created_height`, seen identity and mined height,
@@ -195,3 +199,129 @@ accepted, service enabled by default, schema not checked, operator version check
 5. Decide whether contract v2 adds wallet scanned height for `PriorObservation`.
 6. Audit-chain writes serialized (`BEGIN IMMEDIATE`) and the legacy `operator_confirm` check-then-write
    race fixed with a real unique constraint.
+
+## 12. E2.2: persistent verification state (as built)
+
+Labels: **implemented and tested** (synthetic SQLite databases, fake reader), **test-only**,
+**unavailable** (not built). Nothing in this section was verified against a real wallet, a real
+verifier or real Zcash data.
+
+### 12.1 Tables (revision `0002_verification_state`) — implemented and tested
+
+| Table | Holds | Retention |
+|---|---|---|
+| `donation_verifications` | one row per wallet-verified intent: state, version, `row_revision` (compare-and-set), seen and claimed output identity, review reason, confirmation method, in-flight attempt, pacing, last result, `created_height` | permanent |
+| `verification_attempts` | one row per attempt: trigger, base version, result fields, outcome, transition, superseded time | unchanged attempts prunable after 90 days (§12.4) |
+| `verification_events` | the service's audit entries: transitions and review resolutions | permanent |
+| `verification_operator_requests` | operator idempotency: SHA-256 of the key, the request, and the stored outcome | permanent |
+
+`created_height` is immutable once set (trigger `tg_dv_created_height_fixed`). The legacy
+`donation_intents.status` column is never written by the verification service (U9); legacy expiry
+skips wallet-verified intents (U7). CHECK constraints mirror the service's validation.
+
+### 12.2 Store — implemented and tested
+
+`SqlVerificationStore` (`services/verification/sql_store.py`) implements the same unit-of-work
+interface as `InMemoryVerificationStore`. Each unit is one `BEGIN IMMEDIATE` transaction; record
+updates are compare-and-set on `row_revision`; values are validated before any write; a lost
+compare-and-set or a locked database is `verification_busy` (503); a database that cannot be opened
+or read is `verification_store_unavailable` (503). Both write nothing and never call the reader.
+The E1 service tests in `tests/test_verification_service.py` run against both stores (parametrised
+`memory` / `sql`). On the SQL store, **five test functions are skipped, 13 test cases in all**, each
+through the helper `memory_only` with the reason "operator acceptance needs persistent atomic output
+claims (E2.3)":
+
+| Test function | Skipped cases | What it covers | Why it cannot run on the SQL store in E2.2 |
+|---|---|---|---|
+| `test_one_output_cannot_confirm_two_intents` | 1 | **automatic** claim exclusivity (a second intent paying with the same output goes to review, `output_already_claimed`), then an operator acceptance of that second intent being refused | its last step is an operator acceptance, which the SQL store refuses earlier (`output_claims_unavailable`) than the claim check this test expects. The automatic part is covered separately on the SQL store, within one store instance, by `test_verification_sql_store.py::test_concurrent_confirmations_of_one_output_claim_once` |
+| `test_operator_accepts_review` | 1 | operator acceptance succeeding (review → confirmed, claim recorded) | acceptance is refused on the SQL store |
+| `test_operator_idempotency_key` | 1 | replay and conflict of one key on an **acceptance** | acceptance is refused on the SQL store; key replay and conflict on a *decline* are tested on the SQL store in `test_verification_whole_flow.py` (`test_operator_retry_after_a_lost_reply_returns_the_stored_outcome`, `test_two_processes_racing_with_one_key_produce_one_outcome`) |
+| `test_acceptance_with_a_malformed_identity_is_refused` | 9 (one per malformed identity) | acceptance refused (`output_identity_required`) when the stored seen identity is corrupt | the test corrupts the record in memory; the SQL store refuses to persist a malformed identity at all (`test_verification_sql_store.py::test_invalid_record_values_are_refused_before_writing`) |
+| `test_acceptance_refused_when_identity_disagrees_with_latest_result` | 1 | acceptance refused when the seen identity differs from the latest result's | the test edits the in-memory record directly, which is not possible on the SQL store; on the SQL store acceptance is refused in any case |
+
+Only two of the five (`test_operator_accepts_review`, `test_operator_idempotency_key`) are
+acceptance-success tests. None of the skips hides a refusal: on the SQL store every acceptance is
+refused before any write.
+
+### 12.3 Idempotency keys — implemented and tested
+
+`resolve_review` requires a key in exactly the format of `secrets.token_urlsafe(32)`: 43 characters
+of base64url (`A-Z a-z 0-9 - _`), the last one of `AEIMQUYcgkosw048`. Keys that fit the format but
+look non-random are refused: fewer than 20 distinct characters, a character more than 9 times, a run
+of more than 5 equal characters, an ascending or descending alphabet sequence longer than 5, or any
+8-character block occurring twice. These are heuristics (a random key fails them with probability
+about 3 in 10 million; generate a new one). A refused key is `idempotency_key_invalid` (422) and is
+not consumed. Only the key's SHA-256 is stored; hashing does not make a weak key strong. Records are
+kept permanently, so a retried decision returns its stored outcome even after restart.
+
+### 12.4 Administration — implemented and tested
+
+`db_admin downgrade` and `db_admin prune-verification`: see `E2_OPERATIONS.md` §8 and §9. Both are
+dry runs by default, need `--confirm`, back up first, and never run automatically.
+
+### 12.5 Claims and operator acceptance — test-only / unavailable
+
+* Output claims (one payment output may confirm one intent) go through a `ClaimRegistry`. The only
+  implementation, `InMemoryClaimRegistry`, is **test-only**. Its claims live in the memory of one
+  store instance: they are lost at every restart, and two store instances (for example two backend
+  workers) each have their own, unrelated registry. Verification state, by contrast, is persistent and
+  shared through the database. **Volatile claims therefore cannot guarantee output exclusivity** for:
+  * **automatic confirmation** (pending → confirmed by a verifier result): after a restart, or in a
+    second worker, a second intent paid with the same output would be confirmed (outcome `applied`),
+    not sent to review;
+  * **operator acceptance** (review → confirmed), for the same reason; this is why it is disabled on
+    the SQL store (next point);
+  * **independent workers**: two workers with separate registries could each confirm the same output
+    for different intents at the same time, without any restart.
+* A test marked `xfail(strict=True, raises=AssertionError)`,
+  `test_one_output_cannot_confirm_a_second_intent_after_restart`, demonstrates the first case: after
+  a logical restart, the same synthetic output confirms a second intent automatically. The
+  independent-workers case is not tested.
+* **Production construction is blocked:** `SqlVerificationStore` refuses a non-persistent registry
+  unless `allow_volatile_claims=True`, which only tests pass, and a test checks that nothing under
+  `app/` constructs `InMemoryClaimRegistry`.
+* Operator acceptance (review → confirmed) is **unavailable** on the SQL store
+  (`supports_operator_acceptance = False` → `output_claims_unavailable`, 409), and also needs an
+  acceptable seen identity (`output_identity_required`, 409). These checks run before any write, so
+  the idempotency key is not consumed. Declining (review → expired) works.
+* **The service is not wired into the application:** `create_app` sets it to `None`. With the flag
+  on, the endpoints answer `verification_unavailable`. No code path in the running application can
+  reach the volatile registry.
+
+### 12.6 Status of the E2 requirements (§11)
+
+| §11 item | After E2.2 |
+|---|---|
+| 1. Schema | implemented, except the UNIQUE claim constraint: E2.3 |
+| 2. Persistent store with compare-and-set | implemented (`row_revision`) |
+| 3. `created_height` from a trusted tip source | column and read path implemented; recording at creation needs a trusted tip source (not built) |
+| 4. Creation path for wallet-verified intents | test-only registration helper; no API path |
+| 5. Contract v2 scanned height | not decided |
+| 6. Serialized writes, legacy race | verification writes serialized; legacy engine unchanged until E2.4 |
+
+### 12.7 Required in E2.3 before claims and operator acceptance can be enabled
+
+1. A persistent claim table with `UNIQUE (txid, output_pool, output_index)`, written in the **same
+   transaction** as the state change it guards, replacing the in-memory registry.
+2. A migration for it (with a tested, data-safe downgrade), and a decision on what happens to
+   existing confirmed records that have no claim row.
+3. Claims never released automatically (a declined payment's output stays claimed), and a tested
+   rule for review → confirmed: the claim insert must fail the whole transaction if another intent
+   holds the output.
+4. Then `supports_operator_acceptance = True` on the SQL store, the five skipped functions (§12.2)
+   running on both stores, and fault injection on the claim path.
+
+**E2.3 acceptance criteria for claims** (all must be met, on persistent atomic claims, before claims
+or operator acceptance may be enabled):
+
+* persistent atomic claims protect **automatic confirmation**: a second intent paid with an already
+  claimed output never becomes confirmed;
+* persistent atomic claims protect **operator acceptance**: accepting an output claimed by another
+  intent fails the whole transaction;
+* **concurrent workers** (separate store instances, and separate OS processes) never confirm the same
+  output for different intents;
+* **restart tests verify cross-intent exclusivity**: the strict expected-failure test
+  `test_one_output_cannot_confirm_a_second_intent_after_restart` passes with its `xfail` removed,
+  for both automatic confirmation and operator acceptance.
+5. Only after that: wiring a persistent service into `create_app`, which also needs a real reader,
+   a trusted tip source and the remaining E2.4/E3 work. None of this exists yet.

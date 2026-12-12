@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..db import get_db
@@ -23,6 +23,7 @@ from ..schemas import (
     ReceiptVerifyOut,
 )
 from ..services import audit
+from ..services.verification.intents import WALLET_VERIFIED_MODE
 from ..services.zcash.adapters import PaymentUnavailable, get_adapter
 from ..services.zcash.address import inspect_address
 
@@ -48,10 +49,25 @@ def _out(i: DonationIntent) -> dict:
 
 
 def _expire_if_needed(db: Session, intent: DonationIntent) -> None:
+    # E2.2 (U7, design 5.8): a wallet-verified intent is expired only by the verification service,
+    # which owns its state in donation_verifications. This legacy path never touches it.
+    if intent.mode == WALLET_VERIFIED_MODE:
+        return
     if intent.status == "awaiting_payment" and _aware(intent.expires_at) < datetime.now(UTC):
-        intent.status = "expired"
-        audit.record(db, actor="system", action="donation.expired", subject_type="donation_intent", subject_id=intent.id)
+        # Conditional update: if another request confirmed (or expired) the intent after it was
+        # loaded, nothing is overwritten and no event is written. The mode is rechecked too.
+        changed = db.execute(
+            update(DonationIntent)
+            .where(DonationIntent.id == intent.id, DonationIntent.status == "awaiting_payment",
+                   DonationIntent.mode != WALLET_VERIFIED_MODE)
+            .values(status="expired")
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if changed == 1:
+            audit.record(db, actor="system", action="donation.expired", subject_type="donation_intent",
+                         subject_id=intent.id)
         db.commit()
+        db.refresh(intent)
 
 
 @router.get("/payments/config")

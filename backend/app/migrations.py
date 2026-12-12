@@ -25,10 +25,10 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.pool import NullPool
+
+from .db import immediate_sqlite_engine
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = BACKEND_DIR / "migrations"
@@ -95,26 +95,7 @@ def migration_engine(database_url: str, *, busy_timeout_ms: int = BUSY_TIMEOUT_M
     * foreign-key enforcement is OFF while migrating (see migrations/env.py); integrity is checked
       explicitly after every revision step instead (`check_foreign_keys_after_step`)."""
     sqlite_path(database_url)  # refuse anything but a plain SQLite file
-    timeout_ms = int(busy_timeout_ms)
-    engine = create_engine(
-        database_url,
-        poolclass=NullPool,
-        connect_args={"check_same_thread": False, "timeout": timeout_ms / 1000},
-    )
-
-    @event.listens_for(engine, "connect")
-    def _on_connect(dbapi_connection, _record):
-        dbapi_connection.isolation_level = None
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys = OFF")
-        cursor.execute(f"PRAGMA busy_timeout = {timeout_ms}")
-        cursor.close()
-
-    @event.listens_for(engine, "begin")
-    def _on_begin(connection):
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-
-    return engine
+    return immediate_sqlite_engine(database_url, foreign_keys=False, busy_timeout_ms=busy_timeout_ms)
 
 
 def check_foreign_keys_after_step(*, ctx, step, heads, run_args) -> None:
@@ -330,13 +311,18 @@ def diff_snapshots(expected: dict, actual: dict) -> list[str]:
     return out
 
 
-def baseline_snapshot(script_location: Path | None = None) -> dict:
-    """Schema of `0001_baseline`, built in a throwaway database outside the project."""
-    with tempfile.TemporaryDirectory(prefix="veilcare-baseline-") as tmp:
-        path = Path(tmp) / "baseline.db"
-        upgrade_database(f"sqlite:///{path.as_posix()}", BASELINE_REVISION, script_location=script_location)
+def revision_snapshot(revision: str, script_location: Path | None = None) -> dict:
+    """Schema of `revision`, built in a throwaway database outside the project."""
+    with tempfile.TemporaryDirectory(prefix="veilcare-schema-") as tmp:
+        path = Path(tmp) / "schema.db"
+        upgrade_database(f"sqlite:///{path.as_posix()}", revision, script_location=script_location)
         with closing(read_only_connection(path)) as conn:
             return schema_snapshot(conn)
+
+
+def baseline_snapshot(script_location: Path | None = None) -> dict:
+    """Schema of `0001_baseline`, built in a throwaway database outside the project."""
+    return revision_snapshot(BASELINE_REVISION, script_location)
 
 
 def foreign_key_violations(conn: sqlite3.Connection) -> list[tuple[str, int | None, str]]:
@@ -529,3 +515,142 @@ def adopt_baseline(database_url: str, *, confirm: bool, script_location: Path | 
                           f"Adoption of '{name}' could not be verified: {', '.join(problems)}.",
                           f"Stop, keep the backup {backup.file_name}, and restore it ({OPERATIONS_DOC}).")
     return AdoptionResult(name, True, report, backup)
+
+
+# ---------------------------------------------------------------------------------------------
+# Downgrade (Phase E2.2, decision U8). Explicit only; startup never calls this.
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DowngradePlan:
+    name: str
+    current: str
+    target: str
+    steps: tuple[str, ...]  # revisions undone, newest first
+    tables: tuple[str, ...]  # tables the steps drop; every one is empty
+
+
+@dataclass(frozen=True)
+class DowngradeResult:
+    plan: DowngradePlan
+    performed: bool
+    backup: BackupRecord | None = None
+
+
+def _downgrade_steps(current: str, target: str, script_location: Path | None) -> tuple[list, list[str]]:
+    """Revision scripts from `current` down to (not including) `target`, and the tables they drop.
+    Refuses anything that is not a plain linear path with declared, lossless downgrades."""
+    script = _script(script_location)
+    ancestors, rev = [], current
+    while rev is not None:  # walk the whole chain first: an invalid target is never "unsafe"
+        sc = script.get_revision(rev)
+        rev = sc.down_revision if isinstance(sc.down_revision, str) else None
+        ancestors.append(rev)
+    if target not in ancestors:
+        raise SchemaError("downgrade_target_invalid",
+                          f"{target} is not an earlier revision of {current}. Nothing was changed.",
+                          "Name an ancestor of the database's current revision.")
+    steps, rev = [], current
+    while rev != target:
+        sc = script.get_revision(rev)
+        if rev == BASELINE_REVISION or not isinstance(sc.down_revision, str):
+            raise SchemaError("downgrade_unsafe",
+                              f"Revision {rev} cannot be undone safely (the baseline, or not a single-parent step). "
+                              "Nothing was changed.", f"Restore a verified backup instead ({OPERATIONS_DOC}).")
+        declared = getattr(sc.module, "DOWNGRADE_TABLES", None)
+        if not declared or not all(isinstance(t, str) for t in declared):
+            raise SchemaError("downgrade_unsafe",
+                              f"Revision {rev} does not declare which tables its downgrade drops, so data loss "
+                              "cannot be ruled out. Nothing was changed.",
+                              f"Restore a verified backup instead ({OPERATIONS_DOC}).")
+        steps.append(sc)
+        rev = sc.down_revision
+    return steps, [t for sc in steps for t in sc.module.DOWNGRADE_TABLES]
+
+
+def plan_downgrade(database_url: str, target: str, *, script_location: Path | None = None) -> DowngradePlan:
+    """Read-only. Everything that must hold before a downgrade may run; raises SchemaError if not."""
+    path = sqlite_path(database_url)
+    name = display_name(path)
+    state = inspect_state(database_url, script_location=script_location)
+    if state.kind not in ("current", "behind"):
+        raise refusal_for(state) or SchemaError(
+            "nothing_to_downgrade", f"Database '{name}' does not exist or has no tables.", "Nothing to do.")
+    if target == "base" or target not in known_revisions(script_location):
+        raise SchemaError("downgrade_target_invalid",
+                          f"'{target}' is not a revision that can be downgraded to. Nothing was changed.",
+                          f"Name a known revision; the baseline ({BASELINE_REVISION}) is the lowest.")
+    if target == state.revision:
+        return DowngradePlan(name, state.revision, target, (), ())
+    steps, tables = _downgrade_steps(state.revision, target, script_location)
+    expected = revision_snapshot(state.revision, script_location)
+    try:
+        with closing(read_only_connection(path)) as conn:
+            if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise SchemaError("downgrade_unsafe", f"Database '{name}' fails its integrity check. Nothing was changed.",
+                                  f"Restore a verified backup ({OPERATIONS_DOC}).")
+            if foreign_key_violations(conn):
+                raise SchemaError("downgrade_unsafe", f"Database '{name}' has foreign-key violations. Nothing was changed.",
+                                  f"Restore a verified backup ({OPERATIONS_DOC}).")
+            if diff_snapshots(expected, schema_snapshot(conn)):
+                raise SchemaError("downgrade_unsafe",
+                                  f"Database '{name}' does not have the exact schema of {state.revision}, so a safe "
+                                  "rollback cannot be established. Nothing was changed.",
+                                  f"Investigate, or restore a verified backup ({OPERATIONS_DOC}).")
+            counts = row_counts(conn)
+    except sqlite3.DatabaseError as exc:
+        raise SchemaError("database_unreadable", f"Database '{name}' could not be read ({type(exc).__name__}).",
+                          "Restore it from a verified backup.") from None
+    occupied = [t for t in tables if counts.get(t, 0)]
+    if occupied:
+        raise SchemaError("downgrade_refused_data_present",
+                          f"Downgrading '{name}' would drop {', '.join(occupied)}, which hold rows "
+                          "(verification history or operator requests). Nothing was changed.",
+                          f"Keep the current code, or restore the pre-upgrade backup ({OPERATIONS_DOC}).")
+    return DowngradePlan(name, state.revision, target, tuple(sc.revision for sc in steps), tuple(tables))
+
+
+def downgrade_database(database_url: str, target: str, *, confirm: bool, script_location: Path | None = None,
+                       busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> DowngradeResult:
+    """Undo migrations down to `target`. Without `confirm`: read-only dry run. With `confirm`:
+    the checks of `plan_downgrade`, a verified backup, one `BEGIN IMMEDIATE` transaction (in which
+    each revision's own downgrade re-checks that its tables are empty, so a row written after the
+    dry run still aborts everything), then read-only verification of version, schema and rows."""
+    plan = plan_downgrade(database_url, target, script_location=script_location)
+    if not confirm or not plan.steps:
+        return DowngradeResult(plan, False)
+    path = sqlite_path(database_url)
+    backup = backup_database(database_url, label=f"pre-downgrade-{plan.current}")
+    try:
+        command.downgrade(alembic_config(database_url, script_location=script_location,
+                                         busy_timeout_ms=busy_timeout_ms), target)
+    except OperationalError as exc:
+        raise _locked_or_reraise(exc, path) from None
+    except SchemaError:
+        raise
+    except Exception as exc:
+        raise SchemaError("downgrade_failed",
+                          f"The downgrade of '{plan.name}' was refused or failed ({type(exc).__name__}: "
+                          f"{str(exc)[:200]}); its transaction was rolled back and the database is unchanged.",
+                          f"The backup {backup.file_name} was kept. Run `python -m app.db_admin status`.") from None
+
+    expected = revision_snapshot(target, script_location)
+    expected_rows = {t: n for t, n in backup.row_counts.items() if t not in plan.tables}
+    with closing(read_only_connection(path)) as conn:
+        problems = []
+        if [r[0] for r in conn.execute(f"SELECT version_num FROM {VERSION_TABLE}")] != [target]:
+            problems.append("version row missing or wrong")
+        if conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            problems.append("integrity check failed")
+        if foreign_key_violations(conn):
+            problems.append("foreign-key violations")
+        if diff_snapshots(expected, schema_snapshot(conn)):
+            problems.append(f"schema differs from {target}")
+        if row_counts(conn) != expected_rows:
+            problems.append("row counts changed")
+    if problems:  # pragma: no cover - would be a migration bug
+        raise SchemaError("downgrade_verification_failed",
+                          f"Downgrade of '{plan.name}' could not be verified: {', '.join(problems)}.",
+                          f"Stop, keep the backup {backup.file_name}, and restore it ({OPERATIONS_DOC}).")
+    return DowngradeResult(plan, True, backup)

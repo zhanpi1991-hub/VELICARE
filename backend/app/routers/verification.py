@@ -24,6 +24,12 @@ _STATUS_BY_CODE = {
     "verification_disabled": 503,
     "intent_not_found": 404,
     "not_wallet_verified_mode": 409,
+    # E2.2. Stable codes for operator decisions and storage; any other code stays 503.
+    "verification_busy": 503,  # locked or concurrently changed; nothing written; retry later
+    "verification_store_unavailable": 503,  # database missing or unreadable; nothing written
+    "output_claims_unavailable": 409,  # acceptance needs persistent atomic claims (E2.3); not retryable
+    "output_identity_required": 409,  # no single valid output to accept; the intent stays in review
+    "idempotency_key_invalid": 422,  # key not in the documented high-entropy format
 }
 
 

@@ -1,9 +1,14 @@
-# Database operations (Phase E2.1)
+# Database operations (Phases E2.1 and E2.2)
 
 How VEILCARE's database schema is versioned, and the explicit procedures for adopting, backing up,
-upgrading and restoring a database. SQLite only. Nothing here touches a wallet, keys or the network.
+upgrading, downgrading, pruning and restoring a database. SQLite only. Nothing here touches a wallet,
+keys or the network. Every procedure below was exercised only on temporary synthetic test databases;
+none has been run on the demo database.
 
-Design: `E2_DATABASE_PERSISTENCE_DESIGN.md`; plan: `E2_1_IMPLEMENTATION_PLAN.md`.
+Design: `E2_DATABASE_PERSISTENCE_DESIGN.md`; plans: `E2_1_IMPLEMENTATION_PLAN.md`,
+`E2_2_IMPLEMENTATION_PLAN.md` (as-built notes in its §15).
+
+Revisions: `0001_baseline` (E2.1) and `0002_verification_state` (E2.2, head).
 
 ## 1. What happens at startup
 
@@ -11,7 +16,7 @@ Design: `E2_DATABASE_PERSISTENCE_DESIGN.md`; plan: `E2_1_IMPLEMENTATION_PLAN.md`
 
 | Database | Startup |
 |---|---|
-| File missing, empty, or with no tables | Created from the migrations (`0001_baseline`), then seeded. |
+| File missing, empty, or with no tables | Created from the migrations (up to head), then seeded. |
 | At the code's head revision | Starts normally. |
 | No `alembic_version` table (created before E2.1) | **Refuses**: `database_not_adopted`. |
 | At an older known revision | **Refuses**: `database_behind`. |
@@ -23,7 +28,9 @@ Design: `E2_DATABASE_PERSISTENCE_DESIGN.md`; plan: `E2_1_IMPLEMENTATION_PLAN.md`
 
 The checks for an existing database open it read-only (`mode=ro`). A refused start leaves the file
 byte-for-byte unchanged, which the tests check. The error names the database by file name only, and
-says what to do next. **Startup never upgrades, stamps or adopts an existing database.**
+says what to do next. **Startup never upgrades, stamps, adopts, downgrades or prunes an existing
+database** (a test makes downgrade and prune fail if startup called them, and checks that only
+`db_admin` calls them).
 
 Application connections run with `PRAGMA foreign_keys = ON` (decision D1). This checks new writes
 only. Rows stored before enforcement are not re-validated; `db_admin check` reports them.
@@ -38,7 +45,9 @@ separate approval.
 
 Options:
 
-* adopt it (§3), which keeps its data; or
+* adopt it (§3) **and then upgrade it** (§5), which keeps its data. Adoption alone is not enough
+  for E2.2 code: an adopted database is at `0001_baseline`, and startup refuses it with
+  `database_behind` until it has been upgraded to `0002_verification_state`; or
 * point the backend at a new database: `VEILCARE_DATABASE_URL=sqlite:///C:/path/new.db`. A missing
   file is created and seeded; the demo database stays untouched.
 
@@ -72,6 +81,20 @@ Run from `backend/`, with the backend **stopped**:
 Adoption never creates, alters or drops an existing table and never changes a row. It never repairs
 anything: a failed preflight must be investigated, not forced.
 
+**After adoption the database is at revision `0001_baseline`, not at the code's head.** With E2.2
+code the backend still refuses to start on it (`database_behind`; the refusal says to run the
+upgrade). Bringing it to `0002_verification_state` is a second, separate and explicit step with its
+own dry run, confirmation and verified backup (§5), backend still stopped:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.db_admin upgrade            # read-only dry run
+.\.venv\Scripts\python.exe -m app.db_admin upgrade --confirm  # backup (pre-upgrade-...), then upgrade
+.\.venv\Scripts\python.exe -m app.db_admin status             # expect: current
+```
+
+Adoption never upgrades, and the upgrade never adopts: each needs its own `--confirm`, and each
+makes its own verified backup first. Neither is run by the application.
+
 ## 4. Backups
 
 ```powershell
@@ -89,8 +112,17 @@ anything: a failed preflight must be investigated, not forced.
 * Backups contain the same data as the database. Keep them where the database is; do not copy them
   elsewhere.
 
-`adopt-baseline --confirm` and `upgrade --confirm` make their own backup first (labels
-`pre-adoption`, `pre-upgrade-<revision>`).
+`adopt-baseline --confirm`, `upgrade --confirm`, `downgrade --confirm` and
+`prune-verification --confirm` make their own backup first (labels `pre-adoption`,
+`pre-upgrade-<revision>`, `pre-downgrade-<revision>`, `pre-prune`).
+
+**Backups are sensitive.** From E2.2 on a backup contains verification history: transaction ids,
+output indexes, mined heights, review reasons and timestamps of every attempt, plus the SHA-256
+hashes of operator idempotency keys. In the tests these are synthetic values; in any later real
+deployment they would be real payment identifiers that link donations to the chain. A backup made
+before a prune still holds every pruned row. Treat backups exactly like the database: same machine,
+same access, no copies to chat, tickets or cloud storage. Deleting old backups is a manual decision;
+nothing deletes them.
 
 ## 5. Upgrades (from E2.2 on)
 
@@ -103,7 +135,19 @@ Each run is **one** transaction started with `BEGIN IMMEDIATE`. Foreign-key enfo
 during the run, because batch mode recreates tables and SQLite cannot switch the setting inside a
 transaction. `PRAGMA foreign_key_check` runs after every revision step, and any violation rolls back
 the entire run (`foreign_key_violation`). A revision that raises also rolls back everything,
-including its DDL. In E2.1 the only revision is the baseline, so `upgrade` reports "Nothing to do".
+including its DDL.
+
+Upgrading an E2.1 database (at `0001_baseline`) to `0002_verification_state` creates four empty
+tables, their indexes and one trigger. It does not change any existing table or row; the existing
+`donation_intents.status` column is not touched (decision U9). After the upgrade the application
+starts normally; until then it refuses with `database_behind`. Procedure, backend stopped:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.db_admin status
+.\.venv\Scripts\python.exe -m app.db_admin check
+.\.venv\Scripts\python.exe -m app.db_admin upgrade            # dry run
+.\.venv\Scripts\python.exe -m app.db_admin upgrade --confirm  # backup, then upgrade
+```
 
 ## 6. Rollback and restore
 
@@ -115,12 +159,182 @@ including its DDL. In E2.1 the only revision is the baseline, so `upgrade` repor
   3. rename the current database to `<name>.replaced-<timestamp>`; never delete it;
   4. copy the backup into place under the database's name;
   5. run `db_admin status`.
-* `0001_baseline` cannot be downgraded: that would drop every table. Its `downgrade()` raises.
-  Later revisions must ship tested downgrades.
+* `0001_baseline` cannot be downgraded: that would drop every table. Its `downgrade()` raises, and
+  `db_admin downgrade` refuses `base` or any target below the baseline.
+* `0002_verification_state` can be downgraded only while its tables are empty (§8). Once
+  verification data exists, the only way back to an E2.1 schema is restoring the backup taken before
+  the upgrade, which also discards everything written since.
 
-## 7. Limitations
+## 8. Downgrade (E2.2, decision U8)
+
+```powershell
+.\.venv\Scripts\python.exe -m app.db_admin downgrade --to 0001_baseline            # dry run
+.\.venv\Scripts\python.exe -m app.db_admin downgrade --to 0001_baseline --confirm  # backup, then downgrade
+```
+
+`--to` is required. Without `--confirm` the command is read-only and prints what would be undone and
+which tables would be dropped. With `--confirm` it stops at the first failure:
+
+1. **Plan, read-only.** Refused unless all of these hold (nothing changed, no backup made):
+   * the database is at a revision this code knows (`database_*` codes as at startup);
+   * the target is an earlier revision of it; `base` or an unknown target: `downgrade_target_invalid`;
+   * every revision to undo declares the tables it drops (`DOWNGRADE_TABLES`), has a single parent,
+     and is not the baseline; otherwise `downgrade_unsafe`;
+   * `integrity_check` is `ok` and `foreign_key_check` finds nothing; otherwise `downgrade_unsafe`;
+   * the schema exactly equals that revision's (columns, indexes, foreign keys, triggers): an extra
+     index, a changed column or anything else unexpected means a safe rollback cannot be established
+     (`downgrade_unsafe`);
+   * every table to be dropped is empty; otherwise `downgrade_refused_data_present`, naming the
+     tables. **Verification history and operator idempotency records are never deleted to make a
+     downgrade possible**; there is no force option.
+2. **Verified backup** (`pre-downgrade-<revision>`). If it fails, nothing else happens.
+3. **One `BEGIN IMMEDIATE` transaction** runs the migration's `downgrade()`, which counts the rows
+   again inside the transaction and raises if any exist. A row written between step 1 and step 3
+   therefore rolls everything back (`downgrade_failed`, backup kept). Another process holding the
+   lock: `database_locked`, nothing changed.
+4. **Verification, read-only:** the version is the target, integrity and foreign keys pass, the
+   schema equals the target revision's, and every remaining table has the row count the backup has.
+   Any difference: `downgrade_verification_failed`; restore the backup (§6).
+
+Repeating it once at the target prints "Nothing to do" and makes no backup. A downgraded database is
+refused at startup by E2.2 code (`database_behind`) until it is upgraded again; code from E2.1 runs
+on it.
+
+Limitations: only empty tables can be dropped, so in practice downgrade is for a database that was
+upgraded and never used for verification. It does not undo data, only schema.
+
+## 9. Pruning verification attempts (E2.2, decision U6)
+
+```powershell
+.\.venv\Scripts\python.exe -m app.db_admin prune-verification                                # dry run
+.\.venv\Scripts\python.exe -m app.db_admin prune-verification --confirm --digest <64 hex chars>
+```
+
+Never automatic, never scheduled, never run at startup or in the background. Run it with the backend
+stopped.
+
+**What can be deleted.** Only rows of `verification_attempts`, and only an attempt for which every
+one of these holds:
+
+* it did not change anything: its outcome is not `applied` and it recorded no state transition;
+* its intent's verification state is final (`confirmed` or `expired`);
+* its intent has no attempt in flight;
+* it is not the record's `last_attempt_id`, `last_result_attempt_id` or `in_flight_attempt_id`;
+* it is not running: it finished, or it was superseded without finishing;
+* that moment (`finished_at`, or `superseded_at` for an unfinished attempt) is **strictly more than
+  90 days** before now. Exactly 90 days is kept.
+
+Timestamps are parsed, not compared as text; one unreadable timestamp or an attempt whose intent has
+no record refuses the whole run (`prune_unsafe`).
+
+**What is never deleted:** `verification_events` (permanent audit history),
+`verification_operator_requests` (operator idempotency records, kept permanently; this replaces the
+plan's earlier 30-day proposal), `donation_verifications`, `donation_intents`, and every attempt that
+changed state, is referenced, is running, or belongs to a non-final or in-flight intent.
+
+**Digest confirmation.** The dry run prints the sorted attempt ids (never intent ids or references)
+and `selection digest: <hex>`: SHA-256 of the policy name `veilcare-prune-verification/v1` and the
+sorted ids. `--confirm` requires `--digest` (`prune_digest_required`); a malformed value is
+`prune_digest_invalid`. With `--confirm`:
+
+1. The selection is computed again; if its digest differs from the one given, nothing happens
+   (`prune_selection_changed`; run the dry run again and review it).
+2. Verified backup (`pre-prune`). An empty selection deletes nothing and makes no backup.
+3. One `BEGIN IMMEDIATE` transaction, which holds the write lock from its first statement to
+   COMMIT or ROLLBACK, so no other writer can change anything in between:
+   1. The current counts of `verification_events` and `verification_operator_requests` are read.
+   2. The selection is recomputed **inside this locked transaction**, with every rule listed above
+      (final state, nothing in flight, not referenced, not running, older than 90 days, unchanged).
+      If its digest differs from the confirmed one, the run aborts (`prune_selection_changed`).
+   3. The `DELETE` is restricted to the **selected attempt ids**, in chunks of 500. Its `WHERE` also
+      repeats only the two conditions that can be checked on the attempt row itself: the outcome is
+      not `applied` and the attempt recorded no transition. The other rules (intent state, in-flight
+      attempt, references from the record, age) are **not** repeated in the `WHERE`; they are
+      enforced by step 2, which ran under the same lock.
+   4. The number of deleted rows must equal the size of the selection.
+   5. Before COMMIT: the event and operator-request counts must equal those read in step 1; no
+      `donation_verifications` row may point (`last_attempt_id`, `last_result_attempt_id`,
+      `in_flight_attempt_id`) at an attempt that no longer exists; `PRAGMA foreign_key_check` must
+      find nothing.
+
+   Only then does it commit. Any failure rolls back everything (`prune_failed`, backup kept); a lock
+   held elsewhere is `database_locked`.
+
+Repeating the command once nothing is eligible deletes nothing and makes no backup. Because "now"
+moves, an attempt can become eligible between the dry run and `--confirm`; that is refused as a
+changed selection, and the dry run must be repeated.
+
+## 10. Verification state at restart and after a crash (E2.2)
+
+Verification state lives in `donation_verifications`, `verification_attempts`, `verification_events`
+and `verification_operator_requests`, written only through `SqlVerificationStore`, one
+`BEGIN IMMEDIATE` transaction per step.
+
+**How it was tested.** Everything below comes from `tests/test_verification_whole_flow.py` (and the
+SQL store tests), on temporary synthetic SQLite databases with a fake reader and a controlled clock.
+All of it runs inside **one operating-system process** (the pytest process). Three techniques are
+used, and the results only claim what each technique can show:
+
+* **Logical restart:** every store, engine, service and (test-only) claim registry is discarded and
+  new ones are constructed on the same database file. This shows that what is committed is read
+  back correctly by fresh objects. It is not a restart of a real backend process.
+* **In-process crash simulation:** an exception that the service does not catch (a `BaseException`
+  subclass) is raised at a chosen point: while the reader runs, after the store has issued its SQL
+  but before COMMIT, or at a single statement of the confirming transaction. The store's own
+  rollback path then runs. This shows that a failure at those points leaves no partial write. It
+  does **not** show what SQLite does when the process is killed mid-transaction (that recovery is
+  SQLite's journal rollback, which VEILCARE does not test).
+* **Multi-thread concurrency:** several threads, each calling through its own store instance and
+  engine (so its own SQLite connections), on the same file. SQLite's file locking applies between
+  those connections exactly as between processes, but the test is still one OS process.
+
+Results under those techniques:
+
+* **Restart.** State, attempts, events and operator requests are read back unchanged by a new store
+  and service; repeating a recheck after a restart changes nothing. One test also restarts the
+  FastAPI application object (`create_app`, `ensure_schema`) and finds the state unchanged.
+* **Interrupted while the reader runs** (simulated). The attempt start was committed, so the record
+  shows an attempt in flight. For 30 seconds (the attempt lease) further rechecks answer
+  `in_progress`; after that a new attempt supersedes it (`superseded_at` set, never finished) and
+  verification continues.
+* **Failure before COMMIT** (simulated). Nothing of that transaction is visible: no state change, no
+  attempt result, no event, no claim. Tested by failing each of the three statements of the
+  confirming transaction in turn, and by an uncaught exception after all SQL was issued.
+* **COMMIT succeeded, reply lost** (simulated by raising after COMMIT). A retried operator request
+  with the same idempotency key, even after a logical restart, returns the stored outcome and writes
+  nothing; a different request with that key is `idempotency_conflict`. A retried recheck sees the
+  committed state (`no_change`).
+* **Concurrent requests** (threads, two store instances): eight identical operator requests with
+  one key produce one outcome, one operator request row and one event.
+* **Stale replies** from a slower attempt that was overtaken by a newer one from another store
+  instance are discarded.
+* **Locked database:** `verification_busy` (HTTP 503), nothing written. **Unavailable database**
+  (tested: folder missing; file that is not an SQLite database): `verification_store_unavailable`
+  (HTTP 503), no verification data written, the reader is not called, no file path in the error.
+
+**Not tested, so not claimed:**
+
+* termination of the operating-system process during a transaction (kill, crash of the interpreter)
+  and SQLite's journal recovery afterwards;
+* several independent OS processes (for example several backend workers) using one database;
+* power loss, a full disk, I/O errors and filesystem or SQLite file corruption;
+* several machines, network filesystems, and PostgreSQL;
+* any real wallet, verifier, chain data or Zcash transaction.
+
+**Claims are not part of these guarantees:** output claims are held by a test-only in-memory
+registry, which is lost at every restart and is separate for each store instance; see
+`E1_VERIFICATION_SERVICE.md` §12.5. Production construction refuses that registry (§11), and no
+verification service is wired into the application.
+
+## 11. Limitations
 
 * **SQLite only.** PostgreSQL is not supported or tested (decision Q11).
+* **No persistent verification service is wired in.** `create_app` sets `verification_service` to
+  `None`; with `VEILCARE_WALLET_VERIFICATION` on, the endpoints answer `verification_unavailable`.
+  `SqlVerificationStore` requires a persistent claim registry, which does not exist until E2.3, so it
+  cannot be constructed outside tests (`allow_volatile_claims=True` is test-only).
+* **Operator acceptance (review → confirmed) is disabled on the SQL store**
+  (`supports_operator_acceptance = False`, `output_claims_unavailable`) until E2.3.
 * **The application engine's transaction handling is unchanged until E2.4:** legacy `sqlite3`
   control, with `BEGIN` only before the first write. The races in the design document §7 are not
   fixed by E2.1.
