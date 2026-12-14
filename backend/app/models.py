@@ -15,10 +15,12 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     event,
     text,
 )
@@ -225,6 +227,9 @@ class DonationVerification(Base):
         CheckConstraint("auto_paused IN (0, 1)", name="ck_dv_paused"),
         Index("ix_dv_due", "next_check_after",
               sqlite_where=text("auto_paused = 0 AND next_check_after IS NOT NULL")),
+        # Phase E2.3: parent key of the claims' deferred pointer foreign key (fk_voc_pointer).
+        Index("ux_dv_claim_pointer", "intent_id", "claimed_txid", "claimed_output_pool", "claimed_output_index",
+              unique=True),
     )
 
 
@@ -330,3 +335,179 @@ class VerificationOperatorRequest(Base):
         CheckConstraint("accept IN (0, 1)", name="ck_vor_accept"),
         Index("ix_vor_created", "created_at"),
     )
+
+
+# --- Phase E2.3: persistent, atomic output claims (revision 0003_output_claims) ---------------------
+# The DDL here must equal migrations/versions/0003_output_claims.py byte for byte (tests compare
+# them). The trigger texts are duplicated on purpose: a committed migration never imports app code
+# that may change later.
+
+_TXID_TYPED = "(typeof({c}) = 'text' AND length({c}) = 64 AND {c} NOT GLOB '*[^0-9a-f]*')"
+_POOL_TYPED = "(typeof({c}) = 'integer' AND {c} = 4)"
+_INDEX_TYPED = "(typeof({c}) = 'integer' AND {c} BETWEEN 0 AND 2147483648)"
+
+
+class VerificationOperatorAcceptance(Base):
+    """The exact output an operator accepted. Written before its operator request in the same
+    transaction (the foreign key to the request is checked at COMMIT). Never updated or deleted."""
+
+    __tablename__ = "verification_operator_acceptances"
+
+    key_hash: Mapped[str] = mapped_column(
+        String(64), ForeignKey("verification_operator_requests.key_hash", deferrable=True, initially="DEFERRED"),
+        primary_key=True)
+    intent_id: Mapped[str] = mapped_column(String(36), ForeignKey("donation_verifications.intent_id"))
+    accepted_txid: Mapped[str] = mapped_column(String(64))
+    accepted_output_pool: Mapped[int] = mapped_column(Integer)
+    accepted_output_index: Mapped[int] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint(_TXID_TYPED.format(c="key_hash"), name="ck_voa_key_hash"),
+        CheckConstraint(_TXID_TYPED.format(c="accepted_txid"), name="ck_voa_txid"),
+        CheckConstraint(_POOL_TYPED.format(c="accepted_output_pool"), name="ck_voa_pool"),
+        CheckConstraint(_INDEX_TYPED.format(c="accepted_output_index"), name="ck_voa_index"),
+    )
+
+
+class VerificationOutputClaim(Base):
+    """One permanent claim per output: (txid, output_pool, output_index) is the primary key and an
+    intent holds at most one claim. Never updated or deleted; see the triggers below."""
+
+    __tablename__ = "verification_output_claims"
+
+    txid: Mapped[str] = mapped_column(String(64), primary_key=True)
+    output_pool: Mapped[int] = mapped_column(Integer, primary_key=True)
+    output_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    intent_id: Mapped[str] = mapped_column(String(36), ForeignKey("donation_verifications.intent_id"))
+    claimed_by: Mapped[str] = mapped_column(String(10))
+    attempt_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("verification_attempts.attempt_id"),
+                                                   nullable=True)
+    operator_request: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("verification_operator_requests.key_hash"), nullable=True)
+    claimed_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["intent_id", "txid", "output_pool", "output_index"],
+            ["donation_verifications.intent_id", "donation_verifications.claimed_txid",
+             "donation_verifications.claimed_output_pool", "donation_verifications.claimed_output_index"],
+            name="fk_voc_pointer", deferrable=True, initially="DEFERRED"),
+        UniqueConstraint("intent_id", name="uq_voc_intent"),
+        CheckConstraint(_TXID_TYPED.format(c="txid"), name="ck_voc_txid"),
+        CheckConstraint(_POOL_TYPED.format(c="output_pool"), name="ck_voc_pool"),
+        CheckConstraint(_INDEX_TYPED.format(c="output_index"), name="ck_voc_index"),
+        CheckConstraint("claimed_by IN ('verifier','operator')", name="ck_voc_by"),
+        CheckConstraint("(claimed_by = 'verifier') = (attempt_id IS NOT NULL)", name="ck_voc_attempt"),
+        CheckConstraint("(claimed_by = 'operator') = (operator_request IS NOT NULL)", name="ck_voc_request"),
+    )
+
+
+def _seen_typed(p: str) -> str:
+    return (f"({p}.seen_txid IS NULL OR ({_TXID_TYPED.format(c=p + '.seen_txid')} AND {_POOL_TYPED.format(c=p + '.seen_output_pool')} "
+            f"AND {_INDEX_TYPED.format(c=p + '.seen_output_index')}))")
+
+
+def _claimed_typed(p: str) -> str:
+    return (f"({p}.claimed_txid IS NULL OR ({_TXID_TYPED.format(c=p + '.claimed_txid')} "
+            f"AND {_POOL_TYPED.format(c=p + '.claimed_output_pool')} AND {_INDEX_TYPED.format(c=p + '.claimed_output_index')}))")
+
+
+OUTPUT_CLAIM_TRIGGERS = (
+    # -- claims ------------------------------------------------------------------------------------
+    "CREATE TRIGGER tg_voc_provenance BEFORE INSERT ON verification_output_claims WHEN NOT ("
+    "(NEW.claimed_by = 'verifier' AND EXISTS (SELECT 1 FROM verification_attempts a "
+    "WHERE a.attempt_id = NEW.attempt_id AND a.intent_id = NEW.intent_id AND a.finished_at IS NOT NULL "
+    "AND a.outcome = 'applied' AND a.status = 'confirmed' AND a.transition_to = 'confirmed' "
+    "AND a.txid = NEW.txid AND a.output_pool = NEW.output_pool AND a.output_index = NEW.output_index)) "
+    "OR (NEW.claimed_by = 'operator' AND EXISTS (SELECT 1 FROM verification_operator_requests r "
+    "JOIN verification_operator_acceptances x ON x.key_hash = r.key_hash "
+    "WHERE r.key_hash = NEW.operator_request AND r.intent_id = NEW.intent_id AND x.intent_id = NEW.intent_id "
+    "AND r.accept = 1 AND r.result_state = 'confirmed' AND r.outcome = 'operator_resolved' "
+    "AND x.accepted_txid = NEW.txid AND x.accepted_output_pool = NEW.output_pool "
+    "AND x.accepted_output_index = NEW.output_index))) "
+    "BEGIN SELECT RAISE(ABORT, 'output claim provenance invalid'); END",
+    "CREATE TRIGGER tg_voc_no_update BEFORE UPDATE ON verification_output_claims "
+    "BEGIN SELECT RAISE(ABORT, 'output claims are immutable'); END",
+    "CREATE TRIGGER tg_voc_no_delete BEFORE DELETE ON verification_output_claims "
+    "BEGIN SELECT RAISE(ABORT, 'output claims are never deleted'); END",
+    # -- operator acceptances: written first, then the request, then the claim, then the record ----
+    "CREATE TRIGGER tg_voa_insert BEFORE INSERT ON verification_operator_acceptances WHEN "
+    "EXISTS (SELECT 1 FROM verification_operator_requests r WHERE r.key_hash = NEW.key_hash) "
+    "OR NOT EXISTS (SELECT 1 FROM donation_verifications d WHERE d.intent_id = NEW.intent_id "
+    "AND d.state = 'review' AND d.seen_txid = NEW.accepted_txid AND d.seen_output_pool = NEW.accepted_output_pool "
+    "AND d.seen_output_index = NEW.accepted_output_index AND (d.claimed_txid IS NULL OR "
+    "(d.claimed_txid = NEW.accepted_txid AND d.claimed_output_pool = NEW.accepted_output_pool "
+    "AND d.claimed_output_index = NEW.accepted_output_index))) "
+    "BEGIN SELECT RAISE(ABORT, 'operator acceptance invalid'); END",
+    "CREATE TRIGGER tg_voa_no_update BEFORE UPDATE ON verification_operator_acceptances "
+    "BEGIN SELECT RAISE(ABORT, 'operator acceptances are immutable'); END",
+    "CREATE TRIGGER tg_voa_no_delete BEFORE DELETE ON verification_operator_acceptances "
+    "BEGIN SELECT RAISE(ABORT, 'operator acceptances are never deleted'); END",
+    # -- operator requests: bound to the reviewed record version; decline carries no output -------
+    "CREATE TRIGGER tg_vor_insert BEFORE INSERT ON verification_operator_requests WHEN NOT ("
+    "NEW.outcome = 'operator_resolved' AND EXISTS (SELECT 1 FROM donation_verifications d "
+    "WHERE d.intent_id = NEW.intent_id AND d.state = 'review' AND d.version = NEW.expected_version "
+    "AND NEW.result_version = d.version + 1) AND ("
+    "(NEW.accept = 0 AND NEW.result_state = 'expired' AND NOT EXISTS "
+    "(SELECT 1 FROM verification_operator_acceptances x WHERE x.key_hash = NEW.key_hash)) "
+    "OR (NEW.accept = 1 AND NEW.result_state = 'confirmed' AND EXISTS "
+    "(SELECT 1 FROM verification_operator_acceptances x JOIN donation_verifications d ON d.intent_id = x.intent_id "
+    "WHERE x.key_hash = NEW.key_hash AND x.intent_id = NEW.intent_id AND d.seen_txid = x.accepted_txid "
+    "AND d.seen_output_pool = x.accepted_output_pool AND d.seen_output_index = x.accepted_output_index)))) "
+    "BEGIN SELECT RAISE(ABORT, 'operator request invalid'); END",
+    "CREATE TRIGGER tg_vor_no_update BEFORE UPDATE ON verification_operator_requests "
+    "BEGIN SELECT RAISE(ABORT, 'operator requests are immutable'); END",
+    "CREATE TRIGGER tg_vor_no_delete BEFORE DELETE ON verification_operator_requests "
+    "BEGIN SELECT RAISE(ABORT, 'operator requests are never deleted'); END",
+    # -- attempts that are claim provenance are frozen ---------------------------------------------
+    "CREATE TRIGGER tg_va_claim_frozen BEFORE UPDATE ON verification_attempts WHEN EXISTS "
+    "(SELECT 1 FROM verification_output_claims c WHERE c.attempt_id = OLD.attempt_id) "
+    "BEGIN SELECT RAISE(ABORT, 'attempt is the provenance of an output claim'); END",
+    "CREATE TRIGGER tg_va_claim_kept BEFORE DELETE ON verification_attempts WHEN EXISTS "
+    "(SELECT 1 FROM verification_output_claims c WHERE c.attempt_id = OLD.attempt_id) "
+    "BEGIN SELECT RAISE(ABORT, 'attempt is the provenance of an output claim'); END",
+    # -- records: never start confirmed or claimed; the first pointer only with entering confirmed;
+    #    confirmation needs a claim, matching evidence, and the source state the service uses
+    #    (verifier: awaiting_payment / pending; operator: review)
+    "CREATE TRIGGER tg_dv_claim_insert BEFORE INSERT ON donation_verifications WHEN NEW.state = 'confirmed' "
+    "OR NEW.claimed_txid IS NOT NULL OR NEW.claimed_output_pool IS NOT NULL OR NEW.claimed_output_index IS NOT NULL "
+    "OR NEW.confirmation_method IS NOT NULL "
+    "BEGIN SELECT RAISE(ABORT, 'verification record and output claim disagree'); END",
+    "CREATE TRIGGER tg_dv_claim_update BEFORE UPDATE ON donation_verifications WHEN "
+    "(NEW.state = 'confirmed' AND (NEW.claimed_txid IS NULL OR NEW.confirmation_method IS NULL)) "
+    "OR (OLD.claimed_txid IS NOT NULL AND (NEW.claimed_txid IS NOT OLD.claimed_txid "
+    "OR NEW.claimed_output_pool IS NOT OLD.claimed_output_pool OR NEW.claimed_output_index IS NOT OLD.claimed_output_index)) "
+    "OR (OLD.claimed_txid IS NULL AND NEW.claimed_txid IS NOT NULL AND NOT (NEW.state = 'confirmed' AND OLD.state <> 'confirmed')) "
+    "OR (NEW.claimed_txid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM verification_output_claims c "
+    "WHERE c.intent_id = NEW.intent_id AND c.txid = NEW.claimed_txid AND c.output_pool = NEW.claimed_output_pool "
+    "AND c.output_index = NEW.claimed_output_index)) "
+    "OR (NEW.confirmation_method IS NOT OLD.confirmation_method AND NOT (NEW.state = 'confirmed' AND OLD.state <> 'confirmed')) "
+    "OR (NEW.state = 'confirmed' AND OLD.state <> 'confirmed' AND NOT ("
+    "(NEW.confirmation_method = 'wallet_verified' AND OLD.state IN ('awaiting_payment', 'pending') "
+    "AND OLD.claimed_txid IS NULL AND EXISTS "
+    "(SELECT 1 FROM verification_output_claims c WHERE c.intent_id = NEW.intent_id AND c.claimed_by = 'verifier' "
+    "AND c.attempt_id = NEW.last_attempt_id)) "
+    "OR (NEW.confirmation_method = 'operator_reviewed' AND OLD.state = 'review' "
+    "AND EXISTS (SELECT 1 FROM verification_operator_requests r "
+    "JOIN verification_operator_acceptances x ON x.key_hash = r.key_hash WHERE r.intent_id = NEW.intent_id "
+    "AND r.accept = 1 AND r.result_state = 'confirmed' AND r.result_version = NEW.version "
+    "AND x.accepted_txid = NEW.claimed_txid AND x.accepted_output_pool = NEW.claimed_output_pool "
+    "AND x.accepted_output_index = NEW.claimed_output_index AND (OLD.claimed_txid IS NOT NULL OR EXISTS "
+    "(SELECT 1 FROM verification_output_claims c WHERE c.intent_id = NEW.intent_id AND c.claimed_by = 'operator' "
+    "AND c.operator_request = r.key_hash)))))) "
+    "BEGIN SELECT RAISE(ABORT, 'verification record and output claim disagree'); END",
+    # -- U-12: identity storage classes on records -------------------------------------------------
+    f"CREATE TRIGGER tg_dv_identity_insert BEFORE INSERT ON donation_verifications WHEN NOT {_seen_typed('NEW')} "
+    "BEGIN SELECT RAISE(ABORT, 'verification identity malformed'); END",
+    f"CREATE TRIGGER tg_dv_identity_update BEFORE UPDATE ON donation_verifications WHEN NOT {_seen_typed('NEW')} "
+    f"OR NOT {_claimed_typed('NEW')} "
+    "BEGIN SELECT RAISE(ABORT, 'verification identity malformed'); END",
+)
+
+for _statement in OUTPUT_CLAIM_TRIGGERS:
+    # A trigger needs its own table to exist; its body may name a table created later. The other
+    # tables these triggers are on (records, attempts, operator requests) are created before the
+    # claims table, which references all of them.
+    _on = _statement.split(" ON ", 1)[1].split()[0]
+    _owner = VerificationOperatorAcceptance if _on == "verification_operator_acceptances" else VerificationOutputClaim
+    event.listen(_owner.__table__, "after_create", DDL(_statement))

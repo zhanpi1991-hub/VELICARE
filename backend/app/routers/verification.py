@@ -27,9 +27,15 @@ _STATUS_BY_CODE = {
     # E2.2. Stable codes for operator decisions and storage; any other code stays 503.
     "verification_busy": 503,  # locked or concurrently changed; nothing written; retry later
     "verification_store_unavailable": 503,  # database missing or unreadable; nothing written
+    "verification_store_not_persistent": 503,  # E2.3.2 audit L3: a non-durable store was refused
     "output_claims_unavailable": 409,  # acceptance needs persistent atomic claims (E2.3); not retryable
     "output_identity_required": 409,  # no single valid output to accept; the intent stays in review
     "idempotency_key_invalid": 422,  # key not in the documented high-entropy format
+    # E2.3.2. The database refused a write; the transaction was rolled back; not retryable as is.
+    "output_already_claimed": 409,  # the payment output already counts for another intent
+    "verification_state_conflict": 409,  # duplicate or conflicting verification state
+    "verification_state_invalid": 500,  # the store refused invalid or inconsistent state (a bug)
+    "verification_integrity_violation": 500,  # an unrecognised integrity failure (fail closed)
 }
 
 

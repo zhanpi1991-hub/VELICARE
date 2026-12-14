@@ -136,7 +136,7 @@ def test_missing_creation_height_is_none(sf, sql_db):
 
 def test_intent_not_found(sf):
     assert SqlIntentSource(sf).get("no-such-intent") is None
-    svc = VerificationService(reader=FakeReader(), intents=SqlIntentSource(sf), store=InMemoryVerificationStore(),
+    svc = VerificationService(reader=FakeReader(), intents=SqlIntentSource(sf), store=InMemoryVerificationStore(test_only=True),
                               config=ServiceConfig(enabled=True))
     with pytest.raises(IntentNotFound):
         svc.recheck("no-such-intent", "operator")
@@ -219,7 +219,7 @@ def test_missing_height_through_sql_source_never_calls_the_reader(sf, sql_db):
 def test_unusable_height_from_any_source_fails_closed(height):
     rec = IntentRecord("i", WALLET_VERIFIED_MODE, "SYNTH0000001", 1_000_000, T0 + timedelta(hours=1), height)
     reader = FakeReader()
-    svc = VerificationService(reader=reader, intents=InMemoryIntentSource([rec]), store=InMemoryVerificationStore(),
+    svc = VerificationService(reader=reader, intents=InMemoryIntentSource([rec]), store=InMemoryVerificationStore(test_only=True),
                               config=ServiceConfig(enabled=True), clock=lambda: T0)
     out = svc.recheck("i", "operator")
     assert (out.outcome, out.reason) == ("not_attempted", "intent_created_height_unusable")

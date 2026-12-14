@@ -1,11 +1,13 @@
 """Explicit database administration commands (Phase E2.1). SQLite only.
 
     python -m app.db_admin status                    read-only: schema state of the database
-    python -m app.db_admin check                     read-only: adoption preflight
+    python -m app.db_admin check                     read-only: adoption preflight (unversioned) or
+                                                     claim foreign-key integrity (versioned)
     python -m app.db_admin backup --confirm          verified copy into <db folder>/backups/
     python -m app.db_admin adopt-baseline            read-only dry run of adoption
     python -m app.db_admin adopt-baseline --confirm  backup, then mark as 0001_baseline
-    python -m app.db_admin upgrade --confirm         backup, then apply pending migrations
+    python -m app.db_admin upgrade                   read-only: upgrade preflight (lists refused data)
+    python -m app.db_admin upgrade --confirm         preflight, backup, then apply pending migrations
     python -m app.db_admin downgrade --to REV        read-only dry run of a downgrade (E2.2)
     python -m app.db_admin downgrade --to REV --confirm
                                                      backup, then undo migrations down to REV;
@@ -51,6 +53,13 @@ def _status(url: str) -> int:
 
 def _check(url: str) -> int:
     state = m.inspect_state(url)
+    if state.kind in ("current", "behind"):
+        # Claim integrity (E2.3.1): orphan claims or acceptances that a writer without
+        # foreign-key enforcement could have committed. Counts only, never row contents.
+        _say(f"database: {state.name}; state: {state.kind} ({state.revision}).")
+        m.check_claim_integrity(url)  # raises claim_integrity_violation (exit 1) when found
+        _say("claim integrity: no foreign-key violations in output claims or operator acceptances.")
+        return EXIT_OK
     if state.kind != "unversioned":
         _say(f"database: {state.name}; state: {state.kind}. The adoption preflight applies only to "
              "unversioned databases; use `status`.")
@@ -105,9 +114,18 @@ def _upgrade(url: str, confirm: bool) -> int:
         raise m.refusal_for(state) or m.SchemaError(
             "nothing_to_upgrade", f"Database '{state.name}' does not exist or has no tables.",
             "Start the backend: it creates a new database from the migrations.")
+    check = m.upgrade_preflight(url)
+    if not check.ok:
+        _say(f"database: {state.name} is at {state.revision}; the upgrade to {check.revision} is refused. "
+             "Nothing was changed.")
+        for category, items in sorted(check.problems.items()):
+            _say(f"  - {check.descriptions.get(category, category)} ({len(items)}):")
+            for item in items:
+                _say(f"      {item}")
+        raise check.refusal
     if not confirm:
-        _say(f"database: {state.name} is at {state.revision}; would back it up and upgrade it to {state.head}. "
-             "Stop the backend, then re-run with --confirm.")
+        _say(f"database: {state.name} is at {state.revision}; preflight passed; would back it up and upgrade it "
+             f"to {state.head}. Stop the backend, then re-run with --confirm.")
         return EXIT_OK
     record = m.backup_database(url, label=f"pre-upgrade-{state.revision}")
     m.upgrade_database(url, "head")

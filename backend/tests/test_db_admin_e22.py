@@ -38,6 +38,8 @@ from tests.verification_sql import (  # noqa: F401
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 OLD = NOW - timedelta(days=120)
 V2 = "0002_verification_state"
+V3 = "0003_output_claims"  # head since E2.3.1: downgrades below undo 0003 and 0002
+CLAIM_TABLES = ("verification_output_claims", "verification_operator_acceptances")
 
 
 def url(db: Path) -> str:
@@ -390,17 +392,17 @@ def test_downgrade_dry_run_changes_nothing(sql_db, capsys):
     before = sha(sql_db)
     assert db_admin.main(["downgrade", "--to", m.BASELINE_REVISION], database_url=url(sql_db)) == 0
     out = capsys.readouterr().out
-    assert f"would undo {V2}" in out and all(t in out for t in VERIFICATION_TABLES)
+    assert f"would undo {V3}, {V2}" in out and all(t in out for t in VERIFICATION_TABLES + CLAIM_TABLES)
     assert sha(sql_db) == before and backups(sql_db) == []
 
 
 def test_downgrade_confirm_on_empty_tables(sql_db, capsys):
-    other_rows = {t: n for t, n in rows_by_table(sql_db).items() if t not in VERIFICATION_TABLES}
+    other_rows = {t: n for t, n in rows_by_table(sql_db).items() if t not in VERIFICATION_TABLES + CLAIM_TABLES}
     assert db_admin.main(["downgrade", "--to", m.BASELINE_REVISION, "--confirm"], database_url=url(sql_db)) == 0
     out = capsys.readouterr().out
     [bk] = backups(sql_db)
-    assert f"pre-downgrade-{V2}" in bk.name and bk.name in out
-    assert rows(bk, "SELECT version_num FROM alembic_version") == [(V2,)]  # the backup is the pre-downgrade state
+    assert f"pre-downgrade-{V3}" in bk.name and bk.name in out
+    assert rows(bk, "SELECT version_num FROM alembic_version") == [(V3,)]  # the backup is the pre-downgrade state
     assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(m.BASELINE_REVISION,)]
     assert rows_by_table(sql_db) == other_rows
     with closing(sqlite3.connect(f"file:{sql_db.as_posix()}?mode=ro", uri=True)) as conn:
@@ -442,6 +444,9 @@ def test_downgrade_refused_when_any_e22_table_has_rows(sql_db, fill):
                          "VALUES ('synthetic-intent-1', ?, 'clock', 'verification.transition', 'awaiting_payment', "
                          "'expired')", (ts(NOW),))
         if fill == "operator_request":
+            # Since 0003 an operator request must resolve a record in review at its expected version.
+            conn.execute("UPDATE donation_verifications SET state = 'review', version = 0, "
+                         "review_reason = 'pending_payment_missing' WHERE intent_id = 'synthetic-intent-1'")
             conn.execute("INSERT INTO verification_operator_requests (key_hash, intent_id, accept, expected_version, "
                          "result_state, result_version, outcome, created_at) VALUES (?, 'synthetic-intent-1', 0, 0, "
                          "'expired', 1, 'operator_resolved', ?)", ("ab" * 32, ts(NOW)))
@@ -473,7 +478,7 @@ def test_rows_written_after_the_check_still_abort_the_downgrade(sql_db, monkeypa
     with pytest.raises(m.SchemaError) as err:
         m.downgrade_database(url(sql_db), m.BASELINE_REVISION, confirm=True)
     assert err.value.code == "downgrade_failed" and "kept" in err.value.next_action
-    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V2,)]
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V3,)]
     assert counts(sql_db)["donation_verifications"] == 1  # the row survived; nothing was dropped
     assert len(backups(sql_db)) == 1
 
@@ -550,7 +555,7 @@ def test_locked_database_is_not_downgraded(sql_db):
     finally:
         blocker.rollback()
         blocker.close()
-    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V2,)]
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V3,)]
 
 
 def test_startup_never_downgrades_or_prunes(sql_db, monkeypatch):

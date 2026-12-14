@@ -53,6 +53,27 @@ FROZEN_0002_DDL = {
     "verification_events": "d3374e10d6cb1b285902e687c72ab1ff85d65c9e9f79a2b532cd1d4f8b0f3ad5",
     "verification_operator_requests": "c6c0f727673c8902d8541b5bd0030dcdb047e0b2163eaebe59c9741a3973b713",
 }
+# Phase E2.3.1: SHA-256 of the objects revision 0003_output_claims creates (frozen with it).
+CLAIMS_REVISION = "0003_output_claims"
+FROZEN_0003_DDL = {
+    "tg_dv_claim_insert": "ef3fbcd2c472d2f6355601924b743189cc55c43e2e09b4236e4adaa54a25d201",
+    "tg_dv_claim_update": "4d9bba2bae72a4bf806f60a1e051842ee24a303872d7884e47b3a9f495b51bbb",
+    "tg_dv_identity_insert": "b41d22a4cb4aa3d5bcd0b43d5f067d43d1d340549f511774f40db85d44cda751",
+    "tg_dv_identity_update": "6d620e1a714b88a32e6f02c3eb5de70bfc56fb1f8791305583c606c83c6412af",
+    "tg_va_claim_frozen": "06d3c0886d6da7ba5b0754359ada7ecca02c10d238afc1b4275406cda609e5bc",
+    "tg_va_claim_kept": "2a049b69d84a74d56b9af53a6af3d716bfc04b3333ad0c377a93efed50008f57",
+    "tg_voa_insert": "223e1026dc25fed0e62269908759c4bf369c2ea4cc3fea9f15793dd5010fcf13",
+    "tg_voa_no_delete": "aa6e9d7542744f34f6d4b2ab8aa63df4a2fe08c6bab54ad19cb1a0275d1311a6",
+    "tg_voa_no_update": "94e43788bbe850efbc45b6f8dee4ec3aba66315582e8aaca4359682040c2bd72",
+    "tg_voc_no_delete": "e8cc993b9467dddc26d5ce7d732d4b4e0e1e8de3496bdb1dc9ef41e98b79e713",
+    "tg_voc_no_update": "8602772dfc6726b2a8ba54dd190d6f622426e48abb54a71e7d604e53cf6a683e",
+    "tg_voc_provenance": "dfedc51e10081c6de6a1632c4bf0bb303546f2bfd28ca206d8212818f9f67efc",
+    "tg_vor_insert": "059cfd3e562cfd7cb7beb187f2d51e004c73cfd2ad383d322dc7ba23569d682c",
+    "tg_vor_no_delete": "cf4fe712ac6a3585591d43e4622a365b7262caa9421516176da7554a10806121",
+    "tg_vor_no_update": "4f283e9c602c48914e2828d09f2b881f10ed6f0e0b079df665039f4bb0d9ea15",
+    "verification_operator_acceptances": "a6f55551de6bfd8f1825da0331bab68420b4fecc057ddb54a73a74a350ff6dd5",
+    "verification_output_claims": "0670d83a91e614b36019484f427b9d34e4bc9fcc0d100373d0c6c10822fc6005",
+}
 HEAD = m.head_revision()
 
 
@@ -144,8 +165,8 @@ def script_dir_with(tmp_path: Path, revisions: dict[str, str]) -> Path:
 
 
 def test_head_is_single_and_known():
-    assert m.head_revision() == VERIFICATION_REVISION
-    assert m.known_revisions() == {m.BASELINE_REVISION, VERIFICATION_REVISION}
+    assert m.head_revision() == CLAIMS_REVISION
+    assert m.known_revisions() == {m.BASELINE_REVISION, VERIFICATION_REVISION, CLAIMS_REVISION}
 
 
 def test_baseline_ddl_is_frozen(fresh_db):
@@ -154,6 +175,17 @@ def test_baseline_ddl_is_frozen(fresh_db):
                              "AND name != 'alembic_version'"))
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
     assert {n: h for n, h in hashes.items() if n in FROZEN_BASELINE_DDL} == FROZEN_BASELINE_DDL
+    assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL | FROZEN_0003_DDL
+
+
+def test_revision_0002_alone_is_still_frozen(tmp_path):
+    """0003 adds objects only: at 0002 the database is exactly what 0002 created."""
+    path = tmp_path / "at_0002.db"
+    m.upgrade_database(url_for(path), VERIFICATION_REVISION)
+    with closing(ro(path)) as c:
+        ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table','trigger') "
+                             "AND name != 'alembic_version'"))
+    hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
     assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL
 
 
@@ -212,9 +244,9 @@ def test_baseline_cannot_be_downgraded(fresh_db):
 
     with pytest.raises(RuntimeError, match="cannot be downgraded"):
         command.downgrade(m.alembic_config(url_for(fresh_db)), "base")
-    # one transaction for the whole run: 0002's (empty) tables were not dropped either
+    # one transaction for the whole run: 0002's and 0003's (empty) tables were not dropped either
     assert version_rows(fresh_db) == [HEAD]
-    assert len(tables(fresh_db)) == 12
+    assert len(tables(fresh_db)) == 14
 
 
 # --- startup enforcement ---------------------------------------------------------------------
@@ -331,7 +363,7 @@ def test_adoption_backs_up_stamps_and_preserves_data(tmp_path, legacy_db):
     assert exc.value.code == "database_behind"
     m.upgrade_database(url_for(legacy_db), "head")
     with closing(ro(legacy_db)) as c:
-        assert m.row_counts(c) == counts_before | {t: 0 for t in FROZEN_0002_DDL if not t.startswith("tg_")}
+        assert m.row_counts(c) == counts_before | {t: 0 for t in FROZEN_0002_DDL | FROZEN_0003_DDL if not t.startswith("tg_")}
     with TestClient(create_app(make_settings(tmp_path, database_url=url_for(legacy_db)))) as client:
         assert client.get("/api/health").status_code == 200
 

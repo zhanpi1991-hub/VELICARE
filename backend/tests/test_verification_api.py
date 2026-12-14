@@ -45,7 +45,7 @@ def inject(client, intents=None, reader=None):
     svc = VerificationService(
         reader=reader,
         intents=intents or SqlIntentSource(session_factory()),
-        store=InMemoryVerificationStore(),
+        store=InMemoryVerificationStore(test_only=True),
         config=ServiceConfig(enabled=True),
     )
     client.app.state.verification_service = svc

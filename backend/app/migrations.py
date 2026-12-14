@@ -77,14 +77,42 @@ def display_name(path: Path) -> str:
     return path.name
 
 
+# How long a read waits for another connection's lock before `database_locked` (the driver's
+# default; tests shorten it).
+READ_TIMEOUT_S = 5.0
+
+
 def read_only_connection(path: Path) -> sqlite3.Connection:
     """Open an EXISTING database read-only. SQLite refuses every write on this connection."""
     if not path.is_file():
         raise SchemaError("database_missing", f"Database '{display_name(path)}' does not exist.",
                           "Check VEILCARE_DATABASE_URL.")
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=READ_TIMEOUT_S)
     conn.execute("PRAGMA query_only = ON")
+    conn.execute("PRAGMA foreign_keys = ON")  # explicit; a read-only connection never writes anyway
     return conn
+
+
+def is_locked_error(exc: BaseException) -> bool:
+    """SQLite reports another connection holding a lock as SQLITE_BUSY / SQLITE_LOCKED (any
+    extended code). The driver's message is used only as a fallback for older drivers."""
+    name = getattr(exc, "sqlite_errorname", None) or ""
+    if name.startswith(("SQLITE_BUSY", "SQLITE_LOCKED")):
+        return True
+    return isinstance(exc, sqlite3.OperationalError) and any(w in str(exc).lower() for w in ("locked", "busy"))
+
+
+def locked_error(name: str) -> SchemaError:
+    return SchemaError("database_locked", f"Database '{name}' is in use by another process. Nothing was changed.",
+                       "Stop the backend (and any other program using the database), then retry.")
+
+
+def read_error(exc: sqlite3.DatabaseError, name: str, *, message: str, next_action: str) -> SchemaError:
+    """A read failure: `database_locked` when another connection holds a lock (retry later; the
+    file is fine), otherwise `database_unreadable` with the caller's text. Never driver text."""
+    if is_locked_error(exc):
+        return locked_error(name)
+    return SchemaError("database_unreadable", message, next_action)
 
 
 def migration_engine(database_url: str, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> Engine:
@@ -180,9 +208,8 @@ def inspect_state(database_url: str, *, script_location: Path | None = None) -> 
                 return DatabaseState("unversioned", name, None, head)
             rows = [r[0] for r in conn.execute(f"SELECT version_num FROM {VERSION_TABLE}")]
     except sqlite3.DatabaseError as exc:
-        raise SchemaError("database_unreadable",
-                          f"Database '{name}' could not be read as SQLite ({type(exc).__name__}).",
-                          "Restore it from a verified backup; do not start the backend on it.") from None
+        raise read_error(exc, name, message=f"Database '{name}' could not be read as SQLite ({type(exc).__name__}).",
+                         next_action="Restore it from a verified backup; do not start the backend on it.") from None
     if len(rows) != 1:
         return DatabaseState("invalid_version_table", name, None, head)
     revision = rows[0]
@@ -256,11 +283,61 @@ def ensure_schema(database_url: str, *, script_location: Path | None = None) -> 
         if state.kind != "current":  # pragma: no cover - would be a migration bug
             raise SchemaError("fresh_init_failed", "A new database did not reach the head revision.",
                               "Delete the new, empty database file and report the problem.")
+        check_claim_integrity(database_url)
         return state
     error = refusal_for(state)
     if error:
         raise error
+    check_claim_integrity(database_url)
     return state
+
+
+# ---------------------------------------------------------------------------------------------
+# Claim integrity (Phase E2.3.1). The links between output claims, operator acceptances,
+# records and operator requests are foreign keys, two of them DEFERRED (checked at COMMIT).
+# SQLite enforces foreign keys only on connections that set `PRAGMA foreign_keys = ON`; its
+# default is OFF. Every connection this application opens to write sets it, but another program
+# (for example the sqlite3 shell) may not, and could commit an orphan claim or acceptance. This
+# check DETECTS such rows already in the file, at startup and in `db_admin check`; it cannot
+# prevent a later write by such a program.
+# ---------------------------------------------------------------------------------------------
+
+CLAIM_INTEGRITY_TABLES = ("verification_output_claims", "verification_operator_acceptances")
+
+
+def claim_integrity_violations(conn: sqlite3.Connection) -> dict[str, int]:
+    """{table: number of foreign-key violations} for the claim tables that exist. Counts only:
+    never row contents, identities or key hashes."""
+    present = set(user_tables(conn))
+    out = {}
+    for table in CLAIM_INTEGRITY_TABLES:
+        if table in present:
+            n = len(conn.execute(f"PRAGMA foreign_key_check({_q(table)})").fetchall())
+            if n:
+                out[table] = n
+    return out
+
+
+def check_claim_integrity(database_url: str) -> None:
+    """Raise `claim_integrity_violation` (fail closed) if any claim or acceptance row breaks a
+    foreign key. Read-only."""
+    path = sqlite_path(database_url)
+    name = display_name(path)
+    try:
+        with closing(read_only_connection(path)) as conn:
+            found = claim_integrity_violations(conn)
+    except sqlite3.DatabaseError as exc:
+        raise read_error(exc, name, message=f"Database '{name}' could not be read ({type(exc).__name__}).",
+                         next_action="Restore it from a verified backup.") from None
+    if found:
+        detail = ", ".join(f"{t}: {n}" for t, n in sorted(found.items()))
+        raise SchemaError(
+            "claim_integrity_violation",
+            f"Database '{name}' has output claims or operator acceptances that break a foreign key ({detail}). "
+            "A program that writes without foreign-key enforcement may have changed it. The backend does not start "
+            "on it and nothing was changed.",
+            f"Do not edit the rows. Run `python -m app.db_admin check`, investigate, and restore a verified backup "
+            f"taken before the change ({OPERATIONS_DOC}).")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -417,6 +494,7 @@ def backup_database(database_url: str, *, label: str) -> BackupRecord:
             pass  # claim the name; fails if it already exists, and an existing backup is never touched
         created = True
         with closing(read_only_connection(path)) as src, closing(sqlite3.connect(dest)) as dst:
+            dst.execute("PRAGMA foreign_keys = ON")  # explicit; the page copy below does not re-check
             src.backup(dst)
             source_counts = row_counts(src)
         with closing(read_only_connection(dest)) as check:
@@ -518,6 +596,54 @@ def adopt_baseline(database_url: str, *, confirm: bool, script_location: Path | 
 
 
 # ---------------------------------------------------------------------------------------------
+# Upgrade preflight (Phase E2.3.1). Read-only; run before the backup and the upgrade.
+# ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class UpgradePreflight:
+    name: str
+    current: str | None
+    head: str
+    revision: str | None  # the next revision, whose checks ran (None: nothing pending or no checks)
+    problems: dict[str, list[str]]  # category -> affected intent ids (or object names)
+    descriptions: dict[str, str] = field(default_factory=dict)
+    refusal: SchemaError | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def upgrade_preflight(database_url: str, *, script_location: Path | None = None) -> UpgradePreflight:
+    """Run the next pending revision's own data checks (`upgrade_problems`) on a read-only
+    connection. A revision re-runs the same checks inside its migration transaction, so a row
+    written after this preflight still aborts the upgrade; later revisions run theirs there."""
+    path = sqlite_path(database_url)
+    state = inspect_state(database_url, script_location=script_location)
+    if state.kind != "behind":
+        return UpgradePreflight(state.name, state.revision, state.head, None, {})
+    script = _script(script_location)
+    following = [sc for sc in script.walk_revisions() if sc.down_revision == state.revision]
+    if len(following) != 1:  # pragma: no cover - refused by head_revision for branched scripts
+        raise SchemaError("migration_heads_invalid", "The migration scripts are not a single line.",
+                          "Fix the migration scripts before upgrading.")
+    nxt = following[0]
+    check = getattr(nxt.module, "upgrade_problems", None)
+    if check is None:
+        return UpgradePreflight(state.name, state.revision, state.head, None, {})
+    try:
+        with closing(read_only_connection(path)) as conn:
+            problems = check(lambda sql: conn.execute(sql).fetchall())
+    except sqlite3.DatabaseError as exc:
+        raise read_error(exc, state.name, message=f"Database '{state.name}' could not be read ({type(exc).__name__}).",
+                         next_action="Restore it from a verified backup.") from None
+    descriptions = {c: t for c, t, _sql in getattr(nxt.module, "PREFLIGHT_CHECKS", ())}
+    refusal = nxt.module.refusal(problems) if problems else None
+    return UpgradePreflight(state.name, state.revision, state.head, nxt.revision, problems, descriptions, refusal)
+
+
+# ---------------------------------------------------------------------------------------------
 # Downgrade (Phase E2.2, decision U8). Explicit only; startup never calls this.
 # ---------------------------------------------------------------------------------------------
 
@@ -600,8 +726,8 @@ def plan_downgrade(database_url: str, target: str, *, script_location: Path | No
                                   f"Investigate, or restore a verified backup ({OPERATIONS_DOC}).")
             counts = row_counts(conn)
     except sqlite3.DatabaseError as exc:
-        raise SchemaError("database_unreadable", f"Database '{name}' could not be read ({type(exc).__name__}).",
-                          "Restore it from a verified backup.") from None
+        raise read_error(exc, name, message=f"Database '{name}' could not be read ({type(exc).__name__}).",
+                         next_action="Restore it from a verified backup.") from None
     occupied = [t for t in tables if counts.get(t, 0)]
     if occupied:
         raise SchemaError("downgrade_refused_data_present",

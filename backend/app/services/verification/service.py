@@ -13,6 +13,7 @@ E1: storage is `InMemoryVerificationStore` (not persistent). Nothing here writes
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -113,8 +114,8 @@ class OutputIdentityRequired(VerificationError):
 
 class OutputClaimsUnavailable(VerificationError):
     """The store cannot claim an output persistently and atomically with the state change, so an
-    operator may not confirm (clarification 1). The intent stays in review. Until Phase E2.3 this
-    applies to every SQL-backed store."""
+    operator may not confirm (clarification 1). The intent stays in review. Until Phase E2.3.3
+    (the operator acceptance write path) this applies to every SQL-backed store."""
 
     code = "output_claims_unavailable"
 
@@ -126,11 +127,81 @@ class VerificationStoreUnavailable(VerificationError):
     code = "verification_store_unavailable"
 
 
+class VerificationStoreNotPersistent(VerificationStoreUnavailable):
+    """The store does not keep verification state and output claims durably (`persistent` is not
+    exactly True) and was not explicitly constructed as a test-only reference store
+    (`test_only` exactly True). Such a store may not authorize any verification transition or
+    operator acceptance (audit L3). Raised when the service is built and again before every
+    write path, so swapping the store later cannot bypass it. Nothing is read or written."""
+
+    code = "verification_store_not_persistent"
+
+
+def require_durable_store(store) -> None:
+    """The runtime persistence guard (audit L3). Accepts a store that declares `persistent is
+    True` (the SQL store) or an in-memory reference store constructed with `test_only=True`
+    (tests only; nothing under `app/` does so). Anything else, including a missing or merely
+    truthy attribute, raises `VerificationStoreNotPersistent`. There is no fallback."""
+    if getattr(store, "persistent", None) is True or getattr(store, "test_only", None) is True:
+        return
+    raise VerificationStoreNotPersistent()
+
+
 class VerificationBusy(VerificationError):
     """The store was locked by another writer or changed underneath the transaction. Nothing
     was written; retry later."""
 
     code = "verification_busy"
+
+
+LABEL_FORMAT = re.compile(r"[a-z0-9_.]+")
+
+
+class VerificationIntegrityViolation(VerificationError):
+    """The database refused a write: a constraint, foreign key or trigger caught something the
+    service should never send (E2.3.2). The whole transaction was rolled back and nothing was
+    written. Fails closed and is never retried automatically.
+
+    Carries only fixed, data-free diagnostics: `kind` (the class of failure) and `constraint` (a
+    label from a fixed list, e.g. `verification_output_claims.output`). Never the driver message,
+    SQL, parameters, identities or paths. This base class is the UNEXPECTED kind: a failure the
+    classifier does not recognise is never reported as a business conflict."""
+
+    code = "verification_integrity_violation"
+    kind = "unexpected"
+
+    def __init__(self, constraint: str = "unknown"):
+        # Labels are fixed identifiers in LABEL_FORMAT. Anything else is replaced, so no caller can
+        # put free text (a value, a driver message) into the diagnostics by mistake (audit L2).
+        if not isinstance(constraint, str) or not LABEL_FORMAT.fullmatch(constraint):
+            constraint = "nonconforming_label"
+        super().__init__(f"{self.kind}: {constraint}")
+        self.constraint = constraint
+
+
+class OutputClaimConflict(VerificationIntegrityViolation, OutputAlreadyClaimed):
+    """The output is already claimed (the claims table's primary key refused a second claim).
+    Also an `OutputAlreadyClaimed`, so callers handling that domain error handle this one."""
+
+    code = "output_already_claimed"
+    kind = "output_already_claimed"
+
+
+class VerificationStateConflict(VerificationIntegrityViolation):
+    """Duplicate or conflicting verification state: a unique key other than the output claim
+    (a second record, attempt, running attempt, operator request, or a second claim for one
+    intent)."""
+
+    code = "verification_state_conflict"
+    kind = "state_conflict"
+
+
+class VerificationStateInvalid(VerificationIntegrityViolation):
+    """Invalid or inconsistent persistence state: a CHECK, NOT NULL or foreign-key constraint, or
+    one of the claim/record consistency triggers, refused the write."""
+
+    code = "verification_state_invalid"
+    kind = "invalid_state"
 
 
 # Review reasons where the verifier has seen more than one candidate payment for the intent: an
@@ -181,6 +252,7 @@ class VerificationService:
         clock: Callable[[], datetime] = utcnow,
         new_id: Callable[[], str] = lambda: uuid.uuid4().hex,
     ):
+        require_durable_store(store)  # fail at construction: no non-durable store is ever wired
         self.reader, self.intents, self.store = reader, intents, store
         self.config, self.clock, self.new_id = config, clock, new_id
 
@@ -196,6 +268,7 @@ class VerificationService:
     def recheck(self, intent_id: str, trigger: str) -> Outcome:
         if not self.config.enabled:
             raise VerificationDisabled()
+        require_durable_store(self.store)
         if trigger not in TRIGGERS:
             raise ValueError("unknown trigger")
         intent = self.intents.get(intent_id)
@@ -364,6 +437,7 @@ class VerificationService:
         arriving later is moved to review by the next result, never confirmed."""
         if not self.config.enabled:
             raise VerificationDisabled()
+        require_durable_store(self.store)
         intent = self.intents.get(intent_id)
         if intent is None:
             raise IntentNotFound()
@@ -383,6 +457,7 @@ class VerificationService:
     def resolve_review(self, intent_id: str, *, accept: bool, expected_version: int, idempotency_key: str) -> Outcome:
         if not self.config.enabled:
             raise VerificationDisabled()
+        require_durable_store(self.store)
         if type(accept) is not bool or type(expected_version) is not int:
             raise ValueError("invalid operator decision")
         problem = idempotency_key_problem(idempotency_key)

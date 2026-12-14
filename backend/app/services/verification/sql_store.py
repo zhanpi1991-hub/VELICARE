@@ -20,21 +20,30 @@ verification rules in `service.py` / `state.py` run unchanged. Guarantees:
   Nothing is written.
 * Every value is validated against the contract and the service's code registries BEFORE any
   SQL is sent; free text cannot reach the database.
-* Output claims are NOT persisted in E2.2 (they are Phase E2.3). The store therefore:
-  - refuses a non-persistent claim registry unless `allow_volatile_claims=True` (tests only);
-  - never lets an operator move an intent from `review` to `confirmed`
-    (`OperatorAcceptanceUnavailable`), because a supplied or seen identity is not proof of
-    uniqueness without a persistent, atomic claim.
+* Output claims live only in the database (revision 0003, Phase E2.3.1): a verifier confirmation
+  writes its claim to `verification_output_claims` in the same transaction, and `claim` /
+  `claimed_by_other` read that table under the write lock, so neither a restart nor a second store
+  instance (another worker or process) can forget a claim. There is no in-memory claim registry
+  (removed in E2.3.2); the only memory is a per-transaction staging set, discarded with the
+  transaction.
+* Database constraints and triggers refuse any second claim, provenance mismatch or claim/record
+  disagreement. Such a failure rolls the whole transaction back and is raised as a typed
+  `VerificationIntegrityViolation` (`integrity.classify`), never as the driver error: no SQL,
+  parameters, identities or paths, and no reference to the driver error (`_raise_translated`). It
+  is never retried automatically.
+* An operator still cannot move an intent from `review` to `confirmed` on this store
+  (`OperatorAcceptanceUnavailable`); the acceptance write path is Phase E2.3.3.
 """
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import NoReturn
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
@@ -42,9 +51,14 @@ from sqlalchemy.exc import DatabaseError as DBAPIDatabaseError
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from ...db import create_verification_engine
-from ...models import DonationVerification, VerificationAttempt, VerificationEvent, VerificationOperatorRequest
+from ...models import (
+    DonationVerification,
+    VerificationAttempt,
+    VerificationEvent,
+    VerificationOperatorRequest,
+    VerificationOutputClaim,
+)
 from . import state as _state
-from .claims import ClaimRegistry
 from .contract import (
     MAX_BLOCK_HEIGHT,
     MAX_OUTPUT_INDEX,
@@ -56,7 +70,16 @@ from .contract import (
     VerifierStatus,
 )
 from .idempotency import idempotency_key_problem
-from .service import SERVICE_CODES, Outcome, OutputClaimsUnavailable, VerificationBusy, VerificationStoreUnavailable
+from .integrity import classify, sqlite_code
+from .service import (
+    SERVICE_CODES,
+    Outcome,
+    OutputClaimsUnavailable,
+    VerificationBusy,
+    VerificationError,
+    VerificationStateInvalid,
+    VerificationStoreUnavailable,
+)
 from .state import VState
 from .store import Attempt, AuditEntry, VerificationRecord
 
@@ -64,6 +87,7 @@ DV = DonationVerification.__table__
 VA = VerificationAttempt.__table__
 VE = VerificationEvent.__table__
 VOR = VerificationOperatorRequest.__table__
+VOC = VerificationOutputClaim.__table__
 
 
 # --- errors ---------------------------------------------------------------------------------------
@@ -80,8 +104,17 @@ class StoreConflict(VerificationBusy):
 OperatorAcceptanceUnavailable = OutputClaimsUnavailable
 
 
-class InvalidStoreValue(ValueError):
-    """A value failed validation before being written. Indicates a bug; nothing was written."""
+class InvalidStoreValue(VerificationStateInvalid, ValueError):
+    """A value failed validation before being written. Indicates a bug; nothing was written.
+    Typed (E2.3.2) as invalid persistence state, so it reaches API callers as the stable
+    `verification_state_invalid` code; `constraint` names the check (`pre_write.<what>`, a fixed
+    literal), never the value."""
+
+    def __init__(self, what: str):
+        super().__init__(f"pre_write.{what}")
+
+
+log = logging.getLogger("veilcare.verification.store")
 
 
 # --- validation -----------------------------------------------------------------------------------
@@ -98,8 +131,15 @@ TRIGGERS = frozenset({"donor", "operator", "sweep"})
 METHODS = frozenset({"wallet_verified", "operator_reviewed"})
 
 
+def pre_write_label(what: str) -> str:
+    """The fixed diagnostic label for a pre-write check: lower case, every run of characters
+    outside [a-z0-9] becomes one `_` (so "in-flight pair" -> "in_flight_pair"). `what` is always a
+    literal or a field name, never a value (audit L2)."""
+    return re.sub(r"[^a-z0-9]+", "_", what.lower()).strip("_")
+
+
 def _fail(what: str) -> None:
-    raise InvalidStoreValue(f"refusing to store invalid {what}")
+    raise InvalidStoreValue(pre_write_label(what))
 
 
 def _check_id(value: str | None, what: str, *, required: bool = True) -> None:
@@ -310,6 +350,30 @@ def _unavailable(exc: DBAPIDatabaseError) -> VerificationBusy | VerificationStor
     return VerificationStoreUnavailable()
 
 
+def _raise_translated(error: VerificationError) -> NoReturn:
+    """Raise a typed error that replaces a driver error, keeping no reference to the driver error.
+
+    `raise error from None` is not enough: it only sets `__suppress_context__`, and Python still
+    stores the driver error in `__context__`, where error-reporting tools can read its SQL and
+    parameters. Raising after the handler is not enough either: when the driver error came from
+    the caller's `with` body, the caller is still handling it, so a plain `raise` here records it
+    as `__context__` again. So the error is raised once, both links are cleared, and it is
+    re-raised with a bare `raise`, which never records a context (Phase E2.3.2, audit L1)."""
+    try:
+        raise error
+    except VerificationError as raised:
+        raised.__cause__ = None  # also sets __suppress_context__
+        raised.__context__ = None
+        raise
+
+
+def _log_refusal(error, sqlite: str) -> None:
+    """Internal diagnostics for a refused write: fixed identifiers only (code, kind, constraint
+    label, SQLite result code name). Never the driver message, SQL, parameters or values."""
+    log.warning("verification store refused a write: code=%s kind=%s constraint=%s sqlite=%s",
+                error.code, error.kind, error.constraint, sqlite)
+
+
 def _rollback_quietly(conn) -> None:
     try:
         conn.rollback()
@@ -370,7 +434,7 @@ class _Records:
 
     def __setitem__(self, intent_id: str, rec: VerificationRecord) -> None:
         if self._load(intent_id) is not None:
-            raise InvalidStoreValue("a verification record is never replaced, only updated")
+            _fail("record replacement")  # a verification record is never replaced, only updated
         if rec.intent_id != intent_id:
             _fail("record key")
         self.new[intent_id] = rec
@@ -415,7 +479,7 @@ class _Attempts:
 
     def __setitem__(self, attempt_id: str, a: Attempt) -> None:
         if self._load(attempt_id) is not None or a.attempt_id != attempt_id:
-            raise InvalidStoreValue("attempt ids are unique and never reused")
+            _fail("attempt id reuse")  # attempt ids are unique and never reused
         self.new[attempt_id] = a
 
 
@@ -450,30 +514,56 @@ class _Idempotency:
     def __setitem__(self, key: str, value: tuple[tuple, Outcome]) -> None:
         h = idempotency_key_hash(key)
         if h in self.new or self.get(key) is not None:
-            raise InvalidStoreValue("an idempotency key is recorded once")
+            _fail("idempotency key reuse")  # an idempotency key is recorded once
         self.new[h] = value
 
 
 class SqlUnitOfWork:
-    def __init__(self, store: SqlVerificationStore, conn: Connection, claims):
-        self._store, self._conn, self._claims = store, conn, claims
+    def __init__(self, store: SqlVerificationStore, conn: Connection):
+        self._store, self._conn = store, conn
+        # Claims made in THIS transaction, not yet written (flush writes them from the record
+        # changes). Discarded with the unit of work; never shared between transactions.
+        self._staged: dict[OutputIdentity, str] = {}
         self.records = _Records(conn)
         self.attempts = _Attempts(conn)
         self.audit = _Events()
         self.idempotency = _Idempotency(conn)
 
-    # claims go through the (E2.2: test-only) registry session
+    # -- claims --------------------------------------------------------------------------------
+    # The database table `verification_output_claims` is the only authority. It is read here,
+    # under the BEGIN IMMEDIATE lock, so no other transaction can claim in between. The claim row
+    # itself is written by `flush`, in the order the database triggers require; its primary key
+    # and triggers refuse a second claim even if this check were bypassed.
+
+    def _holder(self, identity: OutputIdentity | None) -> str | None:
+        if identity is None:
+            return None
+        txid, pool, index = identity
+        return self._conn.execute(sa.select(VOC.c.intent_id).where(
+            VOC.c.txid == txid, VOC.c.output_pool == pool, VOC.c.output_index == index)).scalar()
+
+    def _current_holder(self, identity: OutputIdentity | None) -> str | None:
+        if identity is None:
+            return None
+        return self._staged.get(identity) or self._holder(identity)
+
     def claim(self, identity: OutputIdentity, intent_id: str) -> bool:
-        return self._claims.claim(identity, intent_id)
+        holder = self._current_holder(identity)
+        if holder is not None and holder != intent_id:
+            return False
+        self._staged[identity] = intent_id
+        return True
 
     def claimed_by_other(self, identity: OutputIdentity | None, intent_id: str) -> bool:
-        return self._claims.claimed_by_other(identity, intent_id)
+        holder = self._current_holder(identity)
+        return holder is not None and holder != intent_id
 
     # -- flush ---------------------------------------------------------------------------------
 
     def flush(self) -> None:
-        """Validate everything first, then write in foreign-key order. Any failure raises and the
-        caller rolls the whole transaction back."""
+        """Validate everything first, then write in the order the foreign keys and the 0003
+        triggers need: record inserts, attempt finishes, operator requests, claims, record updates,
+        new attempts, events. Any failure raises and the caller rolls the whole transaction back."""
         now = self._store.clock()
         changed_records = [(rec, rev, last_id) for rec, snap, rev, last_id in self.records.loaded.values()
                            if rec != snap]
@@ -504,11 +594,43 @@ class SqlUnitOfWork:
             if out.reason is not None and out.reason not in REVIEW_REASONS:
                 _fail("idempotency reason")
 
+        new_claims = []
+        for rec in self.records.new.values():
+            if rec.claimed_identity is not None:
+                _fail("claim on a new record")  # a record is created before it can be confirmed
+        for rec, _rev, _last in changed_records:
+            snap = self.records.loaded[rec.intent_id][1]
+            if snap.claimed_identity is not None:
+                if rec.claimed_identity != snap.claimed_identity:
+                    _fail("change of a claimed output")  # claims are permanent and never transferred
+            elif rec.claimed_identity is not None:
+                if rec.state is not VState.CONFIRMED or rec.confirmation_method != "wallet_verified":
+                    _fail("claim without a verifier confirmation")
+                new_claims.append(rec)
+
         c = self._conn
         for rec in self.records.new.values():
             c.execute(sa.insert(DV).values(intent_id=rec.intent_id, row_revision=0, created_at=now,
                                            updated_at=now, last_result_attempt_id=self._result_attempt(rec, None, None),
                                            **_record_values(rec)))
+        # Attempts: finish/update loaded ones first: a verifier claim cites its finished attempt.
+        for a in changed_attempts:
+            n = c.execute(sa.update(VA).where(VA.c.attempt_id == a.attempt_id, VA.c.finished_at.is_(None))
+                          .values(**_attempt_values(a))).rowcount
+            if n != 1:
+                raise StoreConflict()
+        # Operator requests before the record they resolve changes (the trigger checks the
+        # reviewed version), and before any claim that cites them.
+        for h, ((intent_id, accept, expected_version), out) in self.idempotency.new.items():
+            c.execute(sa.insert(VOR).values(key_hash=h, intent_id=intent_id, accept=accept,
+                                            expected_version=expected_version, result_state=out.state.value,
+                                            result_version=out.version, outcome=out.outcome, reason=out.reason,
+                                            created_at=now))
+        for rec in new_claims:
+            txid, pool, index = rec.claimed_identity
+            c.execute(sa.insert(VOC).values(txid=txid, output_pool=pool, output_index=index, intent_id=rec.intent_id,
+                                            claimed_by="verifier", attempt_id=rec.last_attempt_id,
+                                            operator_request=None, claimed_at=now))
         for rec, rev, last_id in changed_records:
             snap = self.records.loaded[rec.intent_id][1]
             values = _record_values(rec)
@@ -517,13 +639,8 @@ class SqlUnitOfWork:
                           .values(row_revision=rev + 1, updated_at=now, **values)).rowcount
             if n != 1:
                 raise StoreConflict()
-        # Attempts: finish/update loaded ones before inserting new ones (one running attempt
-        # per intent is a unique index).
-        for a in changed_attempts:
-            n = c.execute(sa.update(VA).where(VA.c.attempt_id == a.attempt_id, VA.c.finished_at.is_(None))
-                          .values(**_attempt_values(a))).rowcount
-            if n != 1:
-                raise StoreConflict()
+        # New attempts after the loaded ones were finished (one running attempt per intent is a
+        # unique index).
         for a in self.attempts.new.values():
             # An attempt still running here had its lease expire (the service only starts a new
             # attempt then): mark it superseded so its late reply is still recorded as stale.
@@ -534,11 +651,6 @@ class SqlUnitOfWork:
         for e in self.audit.new:
             c.execute(sa.insert(VE).values(intent_id=e.intent_id, at=e.at, actor=e.actor, action=e.action,
                                            from_state=e.from_state, to_state=e.to_state, reason=e.reason))
-        for h, ((intent_id, accept, expected_version), out) in self.idempotency.new.items():
-            c.execute(sa.insert(VOR).values(key_hash=h, intent_id=intent_id, accept=accept,
-                                            expected_version=expected_version, result_state=out.state.value,
-                                            result_version=out.version, outcome=out.outcome, reason=out.reason,
-                                            created_at=now))
 
     @staticmethod
     def _result_attempt(rec: VerificationRecord, snap: VerificationRecord | None, last_id: str | None) -> str | None:
@@ -554,65 +666,118 @@ class SqlUnitOfWork:
 # --- store ----------------------------------------------------------------------------------------
 
 
-class SqlVerificationStore:
-    """Persistent verification state. NOT complete before Phase E2.3: claims are not persisted,
-    so `persistent` is False and operator acceptance is refused. Nothing under `app/` constructs
-    this store; `app.state.verification_service` stays None in production."""
+def _translate(conn: Connection, error: DBAPIDatabaseError) -> VerificationError:
+    """Roll back, then the typed error for a driver error: an integrity refusal is classified and
+    logged (fixed identifiers only); locks and other driver errors become busy / unavailable."""
+    _rollback_quietly(conn)
+    if isinstance(error, IntegrityError):
+        # A constraint, foreign key or trigger refused the write. Never retried automatically.
+        translated = classify(error)
+        _log_refusal(translated, sqlite_code(error))
+        return translated
+    return _unavailable(error)
 
-    def __init__(self, database_url: str, *, claims: ClaimRegistry, allow_volatile_claims: bool = False,
-                 busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = lambda: datetime.now(UTC)):
-        if not claims.persistent and not allow_volatile_claims:
-            raise ValueError(
-                "SqlVerificationStore refuses a non-persistent claim registry: claims would be lost on "
-                "restart while verification state survives. Persistent claims are Phase E2.3. "
-                "Tests may pass allow_volatile_claims=True.")
-        self.claims_registry = claims
+
+class _Transaction:
+    """One store transaction: `BEGIN IMMEDIATE` on enter; flush and `COMMIT` on a clean exit;
+    a full rollback otherwise. Driver errors become typed errors; every other exception (including
+    the store's own `InvalidStoreValue` and `StoreConflict`) propagates unchanged.
+
+    A class, not `@contextmanager` (E2.3.2, finding RL1). With a generator-based context manager, a
+    driver error raised in the caller's `with` body is passed to contextlib's `__exit__`, whose frame
+    keeps it as its `value` local. That frame is part of the translated error's traceback, so the
+    raw error (SQL, bound parameters) stayed reachable for as long as the typed error lived. Here
+    `__exit__` translates, drops its own references to the driver error (`exc`, `tb`) and only then
+    raises, through `_raise_translated` (no `__cause__`/`__context__`). Nothing then refers to the
+    driver error, so it is freed while the typed error lives on.
+
+    Debugging consequence: the typed error's traceback ends in this store. The driver's message and
+    its internal frames (SQLAlchemy / sqlite3) are not kept; the log line keeps the code, kind, fixed
+    constraint label and SQLite result-code name."""
+
+    __slots__ = ("_store", "_conn", "_uow")
+
+    def __init__(self, store: SqlVerificationStore):
+        self._store, self._conn, self._uow = store, None, None
+
+    def __enter__(self) -> SqlUnitOfWork:
+        translated: VerificationError | None = None
+        try:
+            conn = self._store._engine.connect()
+        except DBAPIDatabaseError as error:
+            translated = _unavailable(error)
+        if translated is not None:
+            _raise_translated(translated)
+        try:
+            conn.begin()  # BEGIN IMMEDIATE (engine begin event)
+        except DBAPIDatabaseError as error:
+            translated = _unavailable(error)
+        except BaseException:
+            conn.close()
+            raise
+        if translated is not None:
+            conn.close()
+            _raise_translated(translated)
+        self._conn, self._uow = conn, SqlUnitOfWork(self._store, conn)
+        return self._uow
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        conn, uow = self._conn, self._uow
+        self._conn = self._uow = None
+        translated: VerificationError | None = None
+        try:
+            if exc is None:
+                try:
+                    uow.flush()
+                    conn.commit()
+                except DBAPIDatabaseError as error:
+                    translated = _translate(conn, error)
+                except InvalidStoreValue as error:
+                    conn.rollback()
+                    _log_refusal(error, "pre_write_validation")
+                    raise
+                except BaseException:
+                    conn.rollback()
+                    raise
+            elif isinstance(exc, DBAPIDatabaseError):
+                translated = _translate(conn, exc)
+            else:
+                conn.rollback()
+                if isinstance(exc, InvalidStoreValue):
+                    _log_refusal(exc, "pre_write_validation")
+                return False  # the caller's own exception propagates unchanged
+        finally:
+            conn.close()
+        if translated is not None:
+            exc = tb = None  # this frame stays in the typed error's traceback: drop the driver error
+            _raise_translated(translated)
+        return False
+
+
+class SqlVerificationStore:
+    """Persistent verification state, including output claims (stored in the same database and
+    written in the same transaction as the state change). Operator acceptance is still refused
+    until Phase E2.3.3. Nothing under `app/` constructs this store;
+    `app.state.verification_service` stays None in production."""
+
+    def __init__(self, database_url: str, *, busy_timeout_ms: int = 5000,
+                 clock: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self.clock = clock
         self._engine = create_verification_engine(database_url, busy_timeout_ms=busy_timeout_ms)
 
-    @property
-    def persistent(self) -> bool:
-        return bool(self.claims_registry.persistent)
+    # State and claims survive restarts and are shared by every store instance on the file.
+    persistent = True
 
-    # Operator acceptance needs claims stored in the same database transaction (Phase E2.3).
+    # Operator acceptance (review -> confirmed) needs its write path: Phase E2.3.3.
     supports_operator_acceptance = False
 
     def dispose(self) -> None:
         self._engine.dispose()
 
-    @contextmanager
-    def transaction(self) -> Iterator[SqlUnitOfWork]:
-        try:
-            conn = self._engine.connect()
-        except DBAPIDatabaseError as exc:
-            raise _unavailable(exc) from None
-        try:
-            try:
-                conn.begin()  # BEGIN IMMEDIATE (engine begin event)
-            except DBAPIDatabaseError as exc:
-                raise _unavailable(exc) from None
-            # Registry lock is taken only after the database lock: always the same order.
-            with self.claims_registry.session() as staged:
-                uow = SqlUnitOfWork(self, conn, staged)
-                try:
-                    yield uow
-                    uow.flush()
-                    conn.commit()
-                except IntegrityError:
-                    conn.rollback()
-                    raise  # a constraint caught a bug: fail loudly, never retry blindly
-                except DBAPIDatabaseError as exc:
-                    _rollback_quietly(conn)
-                    raise _unavailable(exc) from None
-                except BaseException:
-                    conn.rollback()
-                    raise
-                # Only after COMMIT, and still under the registry lock, so the next transaction
-                # (which takes the registry lock after its BEGIN IMMEDIATE) always sees it.
-                # Discarded on rollback.
-                self.claims_registry.publish(staged)
-        finally:
-            conn.close()
+    def transaction(self) -> _Transaction:
+        """`with store.transaction() as st:` runs one `BEGIN IMMEDIATE` transaction (see
+        `_Transaction`)."""
+        return _Transaction(self)
 
     # -- read-only inspection (tests and operations) ------------------------------------------
 
@@ -639,4 +804,6 @@ class SqlVerificationStore:
 
     @property
     def claims(self) -> dict[OutputIdentity, str]:
-        return self.claims_registry.snapshot()
+        """Every persisted claim, read from the database: {(txid, pool, index): intent_id}."""
+        return {(r.txid, r.output_pool, r.output_index): r.intent_id
+                for r in self._read(sa.select(VOC.c.txid, VOC.c.output_pool, VOC.c.output_index, VOC.c.intent_id))}

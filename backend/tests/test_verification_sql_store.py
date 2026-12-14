@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from app.services.verification.claims import InMemoryClaimRegistry
 from app.services.verification.intents import reference_memo
 from app.services.verification.reader import SYNTHETIC_TXID, FakeReader
 from app.services.verification.service import (
@@ -75,28 +74,38 @@ def to_review(svc, reader, clock, reason="underpaid"):
 # --- construction boundary ------------------------------------------------------------------------
 
 
-def test_volatile_claim_registry_is_refused_by_default(db):
-    with pytest.raises(ValueError, match="non-persistent claim registry"):
-        SqlVerificationStore(f"sqlite:///{db.as_posix()}", claims=InMemoryClaimRegistry())
+# E2.3.2 replaced the E2.2 volatile-registry tests (refusal of a non-persistent registry; nothing
+# constructs it): the registry no longer exists, so those guarantees become "the store takes no
+# registry, its claims are the database's, and no registry code is left".
 
 
-def test_store_with_volatile_claims_is_not_persistent_and_refuses_acceptance(db):
+def test_store_takes_no_claim_registry(db):
+    import inspect
+
+    params = inspect.signature(SqlVerificationStore.__init__).parameters
+    assert "claims" not in params and "allow_volatile_claims" not in params
+    with pytest.raises(TypeError):
+        SqlVerificationStore(f"sqlite:///{db.as_posix()}", claims=object())
+
+
+def test_store_is_persistent_and_still_refuses_acceptance(db):
     store = make_store(db)
-    assert store.persistent is False and store.supports_operator_acceptance is False
+    assert store.persistent is True and store.supports_operator_acceptance is False  # E2.3.3
     store.dispose()
 
 
-def test_nothing_under_app_constructs_the_test_only_registry():
+def test_no_claim_registry_remains_under_app():
     app_dir = Path(__file__).resolve().parent.parent / "app"
-    users = [p for p in app_dir.rglob("*.py")
-             if "InMemoryClaimRegistry(" in p.read_text(encoding="utf-8") and p.name != "claims.py"]
-    assert users == []
+    assert not (app_dir / "services" / "verification" / "claims.py").exists()
+    stale = [p.name for p in app_dir.rglob("*.py") for word in
+             ("ClaimRegistry", "claims_registry", "allow_volatile_claims", "from .claims", "verification.claims")
+             if word in p.read_text(encoding="utf-8")]
+    assert stale == []
 
 
 def test_non_sqlite_url_is_refused():
     with pytest.raises(Exception):
-        SqlVerificationStore("postgresql://synthetic/none", claims=InMemoryClaimRegistry(),
-                             allow_volatile_claims=True)
+        SqlVerificationStore("postgresql://synthetic/none")
 
 
 # --- E1 behaviour through the SQL store -----------------------------------------------------------
@@ -113,7 +122,7 @@ def test_confirm_persists_every_table_and_survives_restart(env):
     before = svc.record("synthetic-intent-1")
     store.dispose()
 
-    restarted = make_store(db, clock=clock)  # a new process: claims are gone, state is not
+    restarted = make_store(db, clock=clock)  # a new process: state AND claims survive (E2.3.1)
     rec = restarted.records["synthetic-intent-1"]
     assert rec == before
     assert rec.state is VState.CONFIRMED and rec.confirmation_method == "wallet_verified"
@@ -121,7 +130,7 @@ def test_confirm_persists_every_table_and_survives_restart(env):
     assert [a.outcome for a in restarted.attempts.values()] == ["applied", "applied"]
     assert [(e.from_state, e.to_state) for e in restarted.audit] == [
         ("awaiting_payment", "pending"), ("pending", "confirmed")]
-    assert restarted.claims == {}  # the reason claims must be persistent before acceptance (E2.3)
+    assert restarted.claims == {(SYNTHETIC_TXID, 4, 0): "synthetic-intent-1"}  # persisted since 0003
     # row_revision moves on every write (insert, finish, start, finish); version only on results.
     assert rows(db, "SELECT row_revision, version FROM donation_verifications") == [(3, 2)]
     restarted.dispose()

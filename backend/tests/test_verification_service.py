@@ -91,7 +91,7 @@ def env(request):
     clock = Clock()
     reader = FakeReader()
     if request.param == "memory":
-        store = InMemoryVerificationStore()
+        store = InMemoryVerificationStore(test_only=True)
         intents = InMemoryIntentSource([intent()])
     else:
         db = request.getfixturevalue("sql_db")
@@ -129,7 +129,7 @@ def run(svc, clock, trigger="operator", iid="synthetic-intent-1"):
 def test_disabled_by_default():
     assert ServiceConfig().enabled is False
     svc = VerificationService(reader=FakeReader(), intents=InMemoryIntentSource([intent()]),
-                              store=InMemoryVerificationStore())
+                              store=InMemoryVerificationStore(test_only=True))
     for call in (lambda: svc.recheck("synthetic-intent-1", "donor"),
                  lambda: svc.expire_if_due("synthetic-intent-1"),
                  lambda: svc.resolve_review("synthetic-intent-1", accept=True, expected_version=0,
@@ -759,7 +759,7 @@ def test_acceptance_refused_by_a_store_without_atomic_claims(env):
 def test_store_without_the_capability_flag_fails_closed():
     class LegacyStore(InMemoryVerificationStore):
         pass
-    del_attr = LegacyStore()
+    del_attr = LegacyStore(test_only=True)
     LegacyStore.supports_operator_acceptance = property(lambda self: "yes")  # truthy but not True
     clock = Clock()
     reader = FakeReader()

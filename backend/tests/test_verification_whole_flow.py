@@ -2,7 +2,7 @@
 
 Every test uses its own temporary synthetic SQLite database (a copy of a template migrated to head),
 a fake reader, a deterministic clock and synthetic intents. "Restart" means discarding every
-service, store, engine and (test-only, volatile) claim registry and building new ones on the same
+service, store and engine and building new ones on the same
 database file; "crash" means an exception that is not an `Exception` (it escapes the service the way
 a killed process would stop it), raised at a chosen point. Nothing here involves a wallet, key,
 address, real transaction, network or the demo database. Real-wallet and real-Zcash behaviour is
@@ -50,7 +50,7 @@ _INTENTS: dict = {}
 
 
 class Process:
-    """One running backend: its own engine, store, test-only claim registry and service. The
+    """One running backend: its own engine, store and service (claims live in the database). The
     synthetic intents (rows in donation_intents) are created once per database and outlive every
     "process", like any persisted intent."""
 
@@ -420,18 +420,22 @@ def test_stale_confirming_reply_after_restart_is_discarded(sql_db, clock):
     p.stop()
 
 
-def test_production_construction_refuses_volatile_claims(sql_db):
-    from app.services.verification.claims import InMemoryClaimRegistry
+def test_store_construction_needs_no_claim_registry(sql_db):
+    """E2.2 refused a volatile registry here; since E2.3.2 there is none to pass."""
     from app.services.verification.sql_store import SqlVerificationStore
 
-    with pytest.raises(ValueError, match="non-persistent"):
-        SqlVerificationStore(f"sqlite:///{sql_db.as_posix()}", claims=InMemoryClaimRegistry())
+    store = SqlVerificationStore(f"sqlite:///{sql_db.as_posix()}")
+    try:
+        assert store.persistent is True and store.claims == {}
+    finally:
+        store.dispose()
+    with pytest.raises(TypeError):
+        SqlVerificationStore(f"sqlite:///{sql_db.as_posix()}", allow_volatile_claims=True)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="E2.3: output claims are not persistent in E2.2, so after a restart the "
-                                       "test-only registry no longer knows an output was claimed. This is why "
-                                       "SqlVerificationStore refuses a volatile registry outside tests.")
 def test_one_output_cannot_confirm_a_second_intent_after_restart(sql_db, clock):
+    """Was a strict expected failure in E2.2 (volatile claims). Since 0003 the claim is a database
+    row read under the write lock, so a restart cannot forget it."""
     p = Process(sql_db, clock)
     p.intents.add(intent(iid="synthetic-intent-2", ref="SYNTH0000002"))
     p.reader.script[MEMO] = [res("ok", clock)]
@@ -440,7 +444,10 @@ def test_one_output_cannot_confirm_a_second_intent_after_restart(sql_db, clock):
     p = Process(sql_db, clock, intents=p.intents)
     p.reader.script[reference_memo("SYNTH0000002")] = [res("ok", clock)]  # the same synthetic output
     try:
-        assert p.svc.recheck("synthetic-intent-2", "operator").state is not VState.CONFIRMED
+        out = p.svc.recheck("synthetic-intent-2", "operator")
+        assert out.state is VState.REVIEW and p.svc.record("synthetic-intent-2").review_reason == "output_already_claimed"
+        assert rows(sql_db, "SELECT intent_id FROM verification_output_claims") == [(IID,)]
+        assert p.svc.record("synthetic-intent-2").claimed_identity is None
     finally:
         p.stop()
 
@@ -462,7 +469,7 @@ class FailingConnection:
         return getattr(self._conn, name)
 
 
-@pytest.mark.parametrize("fail_at", [1, 2, 3])
+@pytest.mark.parametrize("fail_at", [1, 2, 3, 4])
 def test_a_failure_at_any_statement_of_the_confirming_transaction_changes_nothing(sql_db, clock, monkeypatch, fail_at):
     p = Process(sql_db, clock)
     p.reader.script[MEMO] = [res("unmined", clock)]
@@ -474,7 +481,8 @@ def test_a_failure_at_any_statement_of_the_confirming_transaction_changes_nothin
 
     def faulty(self):
         seen["tx"] += 1
-        if seen["tx"] == 2:  # the confirming transaction: record update, attempt update, event insert
+        if seen["tx"] == 2:  # the confirming transaction (since 0003): attempt update, claim insert,
+            # record update, event insert
             self._conn = FailingConnection(self._conn, fail_at)
         real(self)
 
@@ -485,6 +493,7 @@ def test_a_failure_at_any_statement_of_the_confirming_transaction_changes_nothin
     monkeypatch.setattr(sql_store_mod.SqlUnitOfWork, "flush", real)
     rec = p.svc.record(IID)
     assert rec.state is VState.PENDING and rec.claimed_identity is None and p.store.claims == {}
+    assert rows(sql_db, "SELECT count(*) FROM verification_output_claims") == [(0,)]  # no partial claim
     assert rows(sql_db, "SELECT * FROM verification_events") == before_events
     assert rows(sql_db, "SELECT count(*) FROM verification_attempts WHERE outcome = 'applied'") == [(1,)]
     # and it recovers cleanly
@@ -495,7 +504,7 @@ def test_a_failure_at_any_statement_of_the_confirming_transaction_changes_nothin
     p.stop()
 
 
-def test_the_confirming_transaction_has_exactly_three_statements(sql_db, clock, monkeypatch):
+def test_the_confirming_transaction_has_exactly_four_statements(sql_db, clock, monkeypatch):
     """Guards the parametrisation above: if the flush grows, the atomicity test must grow too."""
     p = Process(sql_db, clock)
     p.reader.script[MEMO] = [res("unmined", clock)]
@@ -512,7 +521,7 @@ def test_the_confirming_transaction_has_exactly_three_statements(sql_db, clock, 
 
     monkeypatch.setattr(sql_store_mod.SqlUnitOfWork, "flush", counting)
     p.svc.recheck(IID, "operator")
-    assert counted[-1] == 3
+    assert counted[-1] == 4
     p.stop()
 
 

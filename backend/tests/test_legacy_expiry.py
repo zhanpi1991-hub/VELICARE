@@ -20,6 +20,7 @@ from app.db import session_factory
 from app.models import AuditEvent, DonationIntent, DonationVerification
 from app.routers.donations import _expire_if_needed
 from app.services.verification.intents import WALLET_VERIFIED_MODE
+from tests.verification_sql import confirm_through_claim
 
 PAST = datetime.now(UTC) - timedelta(hours=2)
 FUTURE = datetime.now(UTC) + timedelta(hours=2)
@@ -56,10 +57,14 @@ def wallet_intent(client, *, state: str | None, expires=PAST):
         row.mode, row.expires_at = WALLET_VERIFIED_MODE, expires
         if state is not None:
             extra = {"review_reason": "underpaid"} if state == "review" else {}
+            # Since 0003 a record cannot be created confirmed: it is created pending and confirmed
+            # through a claim, exactly as the verifier does (synthetic output, see confirm_through_claim).
+            db.add(DonationVerification(intent_id=row.id, state="pending" if state == "confirmed" else state,
+                                        created_height=4_800_000, created_at=datetime.now(UTC),
+                                        updated_at=datetime.now(UTC), **extra))
+            db.flush()
             if state == "confirmed":
-                extra = {"confirmation_method": "wallet_verified"}
-            db.add(DonationVerification(intent_id=row.id, state=state, created_height=4_800_000,
-                                        created_at=datetime.now(UTC), updated_at=datetime.now(UTC), **extra))
+                confirm_through_claim(db.connection().exec_driver_sql, row.id, txid="7c" * 32)
         db.commit()
     return base
 

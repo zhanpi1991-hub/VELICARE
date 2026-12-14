@@ -162,8 +162,8 @@ accepted, service enabled by default, schema not checked, operator version check
 
 * No reader process, no wallet, no lightwalletd, no tip source: `FakeReader` returns scripted text.
 * In E1, verification state, claims, attempts, audit entries and idempotency keys were in memory
-  and lost on restart. Since E2.2 all of them except claims can be persisted (§12); claims are still
-  volatile and the SQL store is not wired into the application.
+  and lost on restart. Since E2.2 all of them can be persisted (§12), and since E2.3.1 output claims
+  are too (in E2.2 they were still volatile). The SQL store is not wired into the application.
 * `created_height` (E2.2): stored in `donation_verifications.created_height`, read by
   `SqlIntentSource`. No production path records it yet (no trusted tip source); a missing value is
   `intent_created_height_unknown`, an unusable one `intent_created_height_unusable`, and neither calls
@@ -259,34 +259,58 @@ kept permanently, so a retried decision returns its stored outcome even after re
 `db_admin downgrade` and `db_admin prune-verification`: see `E2_OPERATIONS.md` §8 and §9. Both are
 dry runs by default, need `--confirm`, back up first, and never run automatically.
 
-### 12.5 Claims and operator acceptance — test-only / unavailable
+### 12.5 Claims and operator acceptance
 
-* Output claims (one payment output may confirm one intent) go through a `ClaimRegistry`. The only
-  implementation, `InMemoryClaimRegistry`, is **test-only**. Its claims live in the memory of one
-  store instance: they are lost at every restart, and two store instances (for example two backend
-  workers) each have their own, unrelated registry. Verification state, by contrast, is persistent and
-  shared through the database. **Volatile claims therefore cannot guarantee output exclusivity** for:
-  * **automatic confirmation** (pending → confirmed by a verifier result): after a restart, or in a
-    second worker, a second intent paid with the same output would be confirmed (outcome `applied`),
-    not sent to review;
-  * **operator acceptance** (review → confirmed), for the same reason; this is why it is disabled on
-    the SQL store (next point);
-  * **independent workers**: two workers with separate registries could each confirm the same output
-    for different intents at the same time, without any restart.
-* A test marked `xfail(strict=True, raises=AssertionError)`,
-  `test_one_output_cannot_confirm_a_second_intent_after_restart`, demonstrates the first case: after
-  a logical restart, the same synthetic output confirms a second intent automatically. The
-  independent-workers case is not tested.
-* **Production construction is blocked:** `SqlVerificationStore` refuses a non-persistent registry
-  unless `allow_volatile_claims=True`, which only tests pass, and a test checks that nothing under
-  `app/` constructs `InMemoryClaimRegistry`.
-* Operator acceptance (review → confirmed) is **unavailable** on the SQL store
-  (`supports_operator_acceptance = False` → `output_claims_unavailable`, 409), and also needs an
-  acceptable seen identity (`output_identity_required`, 409). These checks run before any write, so
-  the idempotency key is not consumed. Declining (review → expired) works.
-* **The service is not wired into the application:** `create_app` sets it to `None`. With the flag
-  on, the endpoints answer `verification_unavailable`. No code path in the running application can
-  reach the volatile registry.
+Revised 2026-12-13 (E2.3.2 post-audit remediation, finding L4). The four states below are kept
+apart on purpose: only the first describes what the code does today.
+
+**Current (since E2.3.1 / E2.3.2): persistent SQL output claims.**
+
+* `verification_output_claims` (revision 0003) is the only authority for output ownership. Its
+  primary key is the output, and `UNIQUE (intent_id)` gives one claim per intent.
+* A verifier confirmation writes its claim in the same database transaction as the state change.
+  The store reads the current holder under `BEGIN IMMEDIATE`. Triggers refuse any second,
+  mismatched or altered claim.
+* Claims survive restarts and are shared by every store instance and process on the file.
+* There is no claim registry. `ClaimRegistry`, `InMemoryClaimRegistry` and `allow_volatile_claims`
+  were deleted in E2.3.2. The only claim memory left is a per-transaction staging set, discarded
+  with the transaction.
+* A refused write raises a typed error with no reference to the driver error
+  (`E2_OPERATIONS.md` §11).
+
+**Test-only: the in-memory reference store.**
+
+* `InMemoryVerificationStore` (E1, `persistent = False`) keeps its own volatile claims. It is the
+  reference implementation the shared service tests run against.
+* The service accepts it only when it is constructed with `test_only=True`
+  (`require_durable_store`, finding L3). Any other non-durable store gives
+  `verification_store_not_persistent` (503), at construction and again before every write path.
+* Nothing under `app/` constructs it or opts in, and a test checks that.
+
+**Deferred to E2.3.3: operator acceptance on the SQL store.**
+
+* Review → confirmed is **unavailable** on the SQL store (`supports_operator_acceptance = False` →
+  `output_claims_unavailable`, 409). It also needs an acceptable seen identity
+  (`output_identity_required`, 409).
+* These checks run before any write, so the idempotency key is not consumed. Declining
+  (review → expired) works.
+* The 13 `[sql]` acceptance tests stay skipped until then.
+
+**Not wired.** `create_app` sets the service to `None`. With the flag on, the endpoints answer
+`verification_unavailable`.
+
+**Historical: E2.2 (superseded; none of this is true any more).**
+
+* In E2.2, output claims went through a `ClaimRegistry` whose only implementation,
+  `InMemoryClaimRegistry`, was test-only.
+* Its claims lived in the memory of one store instance. They were lost at every restart, and each
+  store instance had its own registry. Volatile claims therefore could not guarantee output
+  exclusivity for automatic confirmation after a restart or in a second worker, for operator
+  acceptance, or for independent workers.
+* `test_one_output_cannot_confirm_a_second_intent_after_restart` was then a strict expected failure
+  demonstrating the restart case. Since E2.3.1 it is an ordinary passing test.
+* `SqlVerificationStore` then refused a non-persistent registry unless `allow_volatile_claims=True`
+  was passed (tests only). Neither the parameter nor the registry exists any more.
 
 ### 12.6 Status of the E2 requirements (§11)
 
@@ -301,8 +325,12 @@ dry runs by default, need `--confirm`, back up first, and never run automaticall
 
 ### 12.7 Required in E2.3 before claims and operator acceptance can be enabled
 
+Status at 2026-12-13: items 1–3 were done in E2.3.1 (revision 0003). The in-memory registry that
+item 1 replaced was deleted in E2.3.2. Item 4 (operator acceptance) is E2.3.3. The list is kept as
+written in E2.2.
+
 1. A persistent claim table with `UNIQUE (txid, output_pool, output_index)`, written in the **same
-   transaction** as the state change it guards, replacing the in-memory registry.
+   transaction** as the state change it guards, replacing the (E2.2) in-memory registry.
 2. A migration for it (with a tested, data-safe downgrade), and a decision on what happens to
    existing confirmed records that have no claim row.
 3. Claims never released automatically (a declined payment's output stays claimed), and a tested

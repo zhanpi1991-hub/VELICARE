@@ -164,6 +164,70 @@ starts normally; until then it refuses with `database_behind`. Procedure, backen
 * `0002_verification_state` can be downgraded only while its tables are empty (§8). Once
   verification data exists, the only way back to an E2.1 schema is restoring the backup taken before
   the upgrade, which also discards everything written since.
+* `0003_output_claims` can be downgraded only while `verification_output_claims` and
+  `verification_operator_acceptances` are empty (§7). Claims are permanent: once one exists, the
+  only way back is restoring the backup taken before the upgrade.
+
+## 7. Upgrading to `0003_output_claims` (E2.3.1)
+
+`0003_output_claims` adds two tables (`verification_output_claims`,
+`verification_operator_acceptances`), one index (`ux_dv_claim_pointer`) and fifteen triggers. It does
+not alter or rebuild any existing table. From then on the database itself refuses: a second claim
+on an output, a second claim for an intent, a claim without matching provenance, a confirmed record
+without a matching claim, a claim pointer set by any update that does not enter `confirmed`, a
+changed claim pointer, entering `confirmed` from a state the service never confirms from (the
+verifier confirms only from `awaiting_payment` / `pending`, an operator only from `review`), any
+update or deletion of a claim, operator acceptance or operator request, and identity values with the
+wrong SQLite storage class (BLOB, REAL, out of range).
+
+**Foreign keys.** Some of these rules are foreign keys, two of them deferred (checked at COMMIT): a
+claim must match its record's `claimed_*` pointer, and an operator acceptance must have its operator
+request. SQLite enforces foreign keys **only on connections that set `PRAGMA foreign_keys = ON`**;
+its default is OFF. Every connection this application and `db_admin` open sets it (migrations run
+with it off, as SQLite requires for table rebuilds, and run `PRAGMA foreign_key_check` after every
+step instead). Another program that opens the file with the default, such as the `sqlite3` shell, can
+still commit an orphan claim or acceptance. Startup and `db_admin check` therefore look for such rows
+and refuse with `claim_integrity_violation` (table names and counts only, never row contents). This
+**detects** a violation that is already in the file; it cannot stop such a program from writing one
+later, between checks. Do not edit the rows: investigate, and restore a verified backup taken before
+the change.
+
+A database that another process has locked is reported as `database_locked` (stop the other
+program and retry), not as unreadable; only a file SQLite cannot read is `database_unreadable`.
+
+The upgrade **refuses** (code `upgrade_refused_reconciliation_required`, nothing changed) when the
+database already holds data it cannot take over safely:
+
+| Category | Meaning |
+|---|---|
+| `confirmed_records`, `claimed_pointers`, `confirmation_methods` | an existing confirmation; a claim would have to be invented for it |
+| `malformed_seen_identity`, `malformed_claimed_identity`, `malformed_attempt_identity` | an identity value with the wrong storage class or range |
+| `unsupported_operator_requests` | an accepting request, or one whose result does not match its decision |
+| `existing_claim_objects` | a table, index or trigger with a name this revision creates already exists |
+
+The check runs read-only before the backup (`db_admin upgrade`, with or without `--confirm`) and
+again inside the migration transaction, so a row written in between still aborts the upgrade.
+Claims are never reconstructed and nothing is repaired or deleted automatically. The dry run lists
+the affected intent ids per category; investigate them and, where needed, restore a verified backup
+taken before they were written. Procedure, backend stopped:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.db_admin status
+.\.venv\Scripts\python.exe -m app.db_admin upgrade            # preflight; lists refused data
+.\.venv\Scripts\python.exe -m app.db_admin upgrade --confirm  # preflight, backup, then upgrade
+```
+
+**Limits.** The triggers bind every writer that leaves them in place, not someone who can edit the
+file and drop them; the foreign keys bind only writers with foreign keys on (above).
+`PRAGMA foreign_key_check`, run by startup and `db_admin check`, then reports a claim whose record
+pointer was changed or an orphan claim or acceptance.
+Serialisation of concurrent writers relies on SQLite file locking on one host with a local file
+system. Claims cover the wallet-verified path only: a legacy `testnet_manual` confirmation is not
+checked against them, so exclusivity across both paths is not guaranteed (Phase E2.4). A claim
+records what the verifier or an operator accepted; it is only as trustworthy as that evidence. The
+application cannot independently prove that a wallet database is truthful merely because it opens it
+read-only, and SQLite transactions do not solve a compromised wallet database or an untrusted
+lightwalletd server.
 
 ## 8. Downgrade (E2.2, decision U8)
 
@@ -275,7 +339,7 @@ SQL store tests), on temporary synthetic SQLite databases with a fake reader and
 All of it runs inside **one operating-system process** (the pytest process). Three techniques are
 used, and the results only claim what each technique can show:
 
-* **Logical restart:** every store, engine, service and (test-only) claim registry is discarded and
+* **Logical restart:** every store, engine and service is discarded and
   new ones are constructed on the same database file. This shows that what is committed is read
   back correctly by fresh objects. It is not a restart of a real backend process.
 * **In-process crash simulation:** an exception that the service does not catch (a `BaseException`
@@ -321,20 +385,42 @@ Results under those techniques:
 * several machines, network filesystems, and PostgreSQL;
 * any real wallet, verifier, chain data or Zcash transaction.
 
-**Claims are not part of these guarantees:** output claims are held by a test-only in-memory
-registry, which is lost at every restart and is separate for each store instance; see
-`E1_VERIFICATION_SERVICE.md` §12.5. Production construction refuses that registry (§11), and no
-verification service is wired into the application.
+**Claims (since E2.3.1/E2.3.2):** output claims are rows of `verification_output_claims`, written
+in the same transaction as the confirmation and read under the write lock. The E2.2 in-memory claim
+registry was removed in E2.3.2; claims survive restarts and are shared by every store instance on
+the file. No verification service is wired into the application.
 
 ## 11. Limitations
 
 * **SQLite only.** PostgreSQL is not supported or tested (decision Q11).
 * **No persistent verification service is wired in.** `create_app` sets `verification_service` to
   `None`; with `VEILCARE_WALLET_VERIFICATION` on, the endpoints answer `verification_unavailable`.
-  `SqlVerificationStore` requires a persistent claim registry, which does not exist until E2.3, so it
-  cannot be constructed outside tests (`allow_volatile_claims=True` is test-only).
+  `SqlVerificationStore` keeps its claims in the database and takes no claim registry (E2.3.2), but
+  nothing under `app/` constructs it.
 * **Operator acceptance (review → confirmed) is disabled on the SQL store**
-  (`supports_operator_acceptance = False`, `output_claims_unavailable`) until E2.3.
+  (`supports_operator_acceptance = False`, `output_claims_unavailable`) until E2.3.3.
+* **Runtime persistence guard (E2.3.2, audit L3).** `VerificationService` accepts a store only if it
+  declares `persistent is True` (the SQL store), or if it is an in-memory reference store constructed
+  with `test_only=True` (tests only). It checks when it is built and again before `recheck`,
+  `expire_if_due` and `resolve_review`, so a store swapped in later is refused too. Anything else
+  raises `verification_store_not_persistent` (503), with nothing read or written and no fallback.
+  **Trust boundary:** the guard stops accidental wiring of a volatile store. It is not a defence
+  against code that deliberately constructs a store with `test_only=True` or forges
+  `persistent = True`; only code review and the test that no `app/` module sets `test_only` cover
+  that.
+* **Refused writes (E2.3.2).** When a database constraint, foreign key or trigger refuses a
+  verification write, the whole transaction is rolled back and the store raises a typed error, never
+  the driver error: `output_already_claimed` (409), `verification_state_conflict` (409),
+  `verification_state_invalid` (500) or `verification_integrity_violation` (500, unrecognised). The
+  API returns only the code and a fixed message. The log line `verification store refused a write`
+  (logger `veilcare.verification.store`) carries the code, kind, a fixed constraint label and the
+  SQLite result-code name, never SQL, parameters, identities or paths. The typed error keeps no
+  reference to the driver error: not through `__cause__` or `__context__` (audit L1), and not
+  through a traceback frame either. The store transaction is a class-based context manager that
+  drops the driver error before raising (RL1), so the driver error is freed as soon as it is
+  translated. Consequence: the typed error's traceback ends in the store and does not show the
+  driver's message or internal frames; the log line above is the diagnostic record. Such a refusal
+  indicates a bug or a tampered database: it is not retried; run `db_admin check` and investigate.
 * **The application engine's transaction handling is unchanged until E2.4:** legacy `sqlite3`
   control, with `BEGIN` only before the first write. The races in the design document §7 are not
   fixed by E2.1.

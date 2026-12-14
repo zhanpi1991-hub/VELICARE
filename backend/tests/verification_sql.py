@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from app.migrations import upgrade_database
-from app.services.verification.claims import InMemoryClaimRegistry
 from app.services.verification.idempotency import idempotency_key_problem, new_idempotency_key
 from app.services.verification.intents import InMemoryIntentSource, IntentRecord
 from app.services.verification.sql_store import SqlVerificationStore
@@ -77,10 +76,10 @@ class SqlBackedIntents(InMemoryIntentSource):
         super().add(i)
 
 
-def make_sql_store(db: Path, registry=None, **kw) -> SqlVerificationStore:
-    """TEST ONLY: uses the volatile in-memory claim registry."""
-    return SqlVerificationStore(f"sqlite:///{db.as_posix()}", claims=registry or InMemoryClaimRegistry(),
-                                allow_volatile_claims=True, **kw)
+def make_sql_store(db: Path, **kw) -> SqlVerificationStore:
+    """A SQL store on a temporary synthetic database. Claims are persisted in that database
+    (there is no claim registry since E2.3.2)."""
+    return SqlVerificationStore(f"sqlite:///{db.as_posix()}", **kw)
 
 
 def rows(db: Path, sql: str, *args) -> list[tuple]:
@@ -103,3 +102,28 @@ def fresh_key() -> str:
         k = new_idempotency_key()
         if idempotency_key_problem(k) is None:
             return k
+
+
+SYNTHETIC_TS = "2026-08-15 12:00:00.000000"
+
+
+def confirm_through_claim(execute, intent_id: str, *, txid: str, index: int = 0, attempt_id: str | None = None,
+                          ts: str = SYNTHETIC_TS) -> str:
+    """Confirm an existing `pending` record the way the verifier does since 0003, in the caller's
+    transaction: finish an applied, confirmed attempt for the synthetic output, insert the claim
+    that cites it, then set the record's state, pointer, method and last attempt (the order the
+    0003 triggers require). `execute(sql, params)` runs one statement. Returns the attempt id."""
+    attempt_id = attempt_id or f"claim-{intent_id}"[:36]
+    execute("INSERT INTO verification_attempts (attempt_id, intent_id, triggered_by, started_at, base_version, "
+            "finished_at, outcome, status, reason, retry, txid, output_pool, output_index, mined_height, "
+            "confirmations, verified_at, transition_from, transition_to) VALUES (?, ?, 'sweep', ?, 0, ?, 'applied', "
+            "'confirmed', 'ok', 'none', ?, 4, ?, 4800010, 10, ?, 'pending', 'confirmed')",
+            (attempt_id, intent_id, ts, ts, txid, index, ts))
+    execute("INSERT INTO verification_output_claims (txid, output_pool, output_index, intent_id, claimed_by, "
+            "attempt_id, operator_request, claimed_at) VALUES (?, 4, ?, ?, 'verifier', ?, NULL, ?)",
+            (txid, index, intent_id, attempt_id, ts))
+    execute("UPDATE donation_verifications SET state = 'confirmed', version = version + 1, seen_txid = ?, "
+            "seen_output_pool = 4, seen_output_index = ?, claimed_txid = ?, claimed_output_pool = 4, "
+            "claimed_output_index = ?, confirmation_method = 'wallet_verified', last_attempt_id = ? "
+            "WHERE intent_id = ?", (txid, index, txid, index, attempt_id, intent_id))
+    return attempt_id

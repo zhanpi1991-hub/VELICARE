@@ -82,13 +82,18 @@ class InMemoryVerificationStore:
     claims: dict[OutputIdentity, str] = field(default_factory=dict)  # identity -> intent_id
     audit: list[AuditEntry] = field(default_factory=list)
     idempotency: dict[str, tuple[tuple, object]] = field(default_factory=dict)
+    # Must be passed explicitly (`InMemoryVerificationStore(test_only=True)`): without it the
+    # service refuses this store (`require_durable_store`, audit L3), because nothing here
+    # survives the process. Tests pass it; nothing under `app/` does.
+    test_only: bool = False
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     persistent = False  # stated explicitly so no caller can mistake this for durable storage
     # Claims live in this object under the same lock and lifetime as the state they protect, so a
     # claim and the confirmation it justifies are always kept or lost together. The service lets
     # an operator accept only on a store that declares this (the SQL store does not before E2.3).
-    # This store is test-only and is never wired into the application.
+    # This store is test-only and is never wired into the application; the service accepts it
+    # only when constructed with test_only=True, so this capability is reachable only in tests.
     supports_operator_acceptance = True
 
     @contextmanager
