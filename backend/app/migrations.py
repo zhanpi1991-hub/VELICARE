@@ -15,12 +15,15 @@ See docs/architecture/E2_1_IMPLEMENTATION_PLAN.md and docs/architecture/E2_OPERA
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import tempfile
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock, get_ident
 
 from alembic import command
 from alembic.config import Config
@@ -262,10 +265,17 @@ def refusal_for(state: DatabaseState) -> SchemaError | None:
 
 def upgrade_database(database_url: str, target: str = "head", *, script_location: Path | None = None,
                      busy_timeout_ms: int = BUSY_TIMEOUT_MS) -> None:
-    """Run migrations up to `target`. Callers decide when this is allowed (see module docstring)."""
+    """Run migrations up to one canonical target revision.
+
+    `target` must be a known revision ID, or `head`/`heads` when the migration graph has exactly
+    one head. Relative selectors, revision ranges, branch-qualified aliases, and multi-target
+    expressions are unsupported. When the graph has multiple heads, specify a canonical revision
+    ID. Downgrades require a known earlier revision; `base` is not a supported downgrade target.
+    Callers decide when this is allowed (see module docstring).
+    """
     try:
-        command.upgrade(alembic_config(database_url, script_location=script_location,
-                                       busy_timeout_ms=busy_timeout_ms), target)
+        _run_alembic("upgrade", database_url, target, script_location=script_location,
+                     busy_timeout_ms=busy_timeout_ms)
     except OperationalError as exc:
         raise _locked_or_reraise(exc, sqlite_path(database_url)) from None
 
@@ -467,6 +477,183 @@ class BackupRecord:
     row_counts: dict[str, int]
 
 
+@dataclass(frozen=True)
+class _VerifiedBackup:
+    database_identity: str
+    backup_path: str
+    backup_digest: str
+
+
+@dataclass(frozen=True)
+class _MigrationExecution:
+    config: Config
+    operation: str
+    database_identity: str
+    target_revision: str
+    owner_thread: int
+    backup_receipt_identity: tuple[str, str] | None
+
+
+_ACTIVE_MIGRATION_EXECUTION: ContextVar[object | None] = ContextVar(
+    "veilcare_active_migration_execution", default=None)
+_MIGRATION_EXECUTIONS: dict[object, _MigrationExecution] = {}
+_MIGRATION_EXECUTIONS_LOCK = Lock()
+_VERIFIED_BACKUP_RECEIPTS: dict[object, _VerifiedBackup] = {}
+
+
+def _migration_database_identity(database_url: str) -> str:
+    return os.path.normcase(str(sqlite_path(database_url)))
+
+
+def _migration_target(operation: str, target: str, script_location: Path | None) -> str:
+    if operation not in {"upgrade", "downgrade", "stamp"}:
+        raise SchemaError("migration_operation_unsupported", "The migration operation is not supported.",
+                          "Use the supported upgrade, stamp, or confirmed downgrade command.")
+    if not isinstance(target, str) or not target or target != target.strip():
+        raise SchemaError("migration_target_invalid", "The migration target must be one revision.",
+                          "Name one known revision or the single head revision.")
+    heads = _script(script_location).get_heads()
+    if target in {"head", "heads"}:
+        if len(heads) != 1:
+            raise SchemaError("migration_heads_invalid", f"Expected one migration head, found {len(heads)}.",
+                              "Merge or fix the migration scripts before running migrations.")
+        return heads[0]
+    if target not in known_revisions(script_location):
+        raise SchemaError("migration_target_invalid", f"'{target}' is not a canonical migration revision.",
+                          "Name one known revision or the single head revision.")
+    return target
+
+
+def _consume_verified_backup_receipt(receipt: object, database_identity: str) -> tuple[str, str]:
+    try:
+        with _MIGRATION_EXECUTIONS_LOCK:
+            verified = _VERIFIED_BACKUP_RECEIPTS.get(receipt)
+            if verified is not None and verified.database_identity == database_identity:
+                _VERIFIED_BACKUP_RECEIPTS.pop(receipt)
+    except TypeError:
+        verified = None
+    if verified is None or verified.database_identity != database_identity:
+        raise SchemaError("migration_authorization_invalid",
+                          "A verified backup receipt for this database is required.",
+                          "Create a verified backup through the supported downgrade workflow.")
+
+    backup_path = Path(verified.backup_path)
+    if not backup_path.is_file() or _sha256(backup_path) != verified.backup_digest:
+        raise SchemaError("migration_authorization_invalid",
+                          "The verified backup is no longer available or has changed.",
+                          "Create a new verified backup before downgrading.")
+    return verified.backup_path, verified.backup_digest
+
+
+def _discard_verified_backup_receipt(receipt: object) -> None:
+    try:
+        with _MIGRATION_EXECUTIONS_LOCK:
+            _VERIFIED_BACKUP_RECEIPTS.pop(receipt, None)
+    except TypeError:
+        pass
+
+
+def _run_alembic(operation: str, database_url: str, target: str, *,
+                 script_location: Path | None = None, busy_timeout_ms: int = BUSY_TIMEOUT_MS,
+                 receipt: object | None = None) -> None:
+    if operation not in {"upgrade", "downgrade", "stamp"}:
+        raise SchemaError("migration_operation_unsupported", "The migration operation is not supported.",
+                          "Use the supported upgrade, stamp, or confirmed downgrade command.")
+    if _ACTIVE_MIGRATION_EXECUTION.get() is not None:
+        raise SchemaError("migration_nested_execution",
+                          "Nested Alembic adapter execution is not supported.",
+                          "Allow the active migration command to finish before starting another.")
+
+    canonical_target = _migration_target(operation, target, script_location)
+    database_identity = _migration_database_identity(database_url)
+    if operation == "downgrade":
+        if receipt is None:
+            raise SchemaError("migration_authorization_invalid",
+                              "A verified backup receipt is required for downgrade.",
+                              "Run the supported confirmed downgrade command.")
+        backup_identity = _consume_verified_backup_receipt(receipt, database_identity)
+    else:
+        if receipt is not None:
+            raise SchemaError("migration_authorization_invalid",
+                              "Backup receipts are valid only for downgrade execution.",
+                              "Use the supported migration command.")
+        backup_identity = None
+
+    cfg = alembic_config(database_url, script_location=script_location, busy_timeout_ms=busy_timeout_ms)
+    cfg.attributes["veilcare_migration_operation"] = operation
+    cfg.attributes["veilcare_migration_target"] = canonical_target
+    capability = object()
+    execution = _MigrationExecution(
+        config=cfg,
+        operation=operation,
+        database_identity=database_identity,
+        target_revision=canonical_target,
+        owner_thread=get_ident(),
+        backup_receipt_identity=backup_identity,
+    )
+    with _MIGRATION_EXECUTIONS_LOCK:
+        _MIGRATION_EXECUTIONS[capability] = execution
+    context_token = _ACTIVE_MIGRATION_EXECUTION.set(capability)
+    try:
+        if operation == "upgrade":
+            command.upgrade(cfg, canonical_target)
+        elif operation == "downgrade":
+            command.downgrade(cfg, canonical_target)
+        else:
+            command.stamp(cfg, canonical_target)
+    finally:
+        _ACTIVE_MIGRATION_EXECUTION.reset(context_token)
+        with _MIGRATION_EXECUTIONS_LOCK:
+            _MIGRATION_EXECUTIONS.pop(capability, None)
+
+
+def _validate_migration_execution(config: object, operation: object, database_url: object,
+                                  target: object, actual_target: object) -> None:
+    capability = _ACTIVE_MIGRATION_EXECUTION.get()
+    if capability is None:
+        raise SchemaError(
+            "migration_authorization_required",
+            "Migrations must be invoked through a supported VEILCARE migration wrapper.",
+            "Use the documented application or administrative migration command.",
+        )
+
+    with _MIGRATION_EXECUTIONS_LOCK:
+        execution = _MIGRATION_EXECUTIONS.get(capability)
+        if (execution is None or config is not execution.config
+                or execution.owner_thread != get_ident()):
+            raise SchemaError(
+                "migration_authorization_invalid",
+                "The migration execution context is missing, invalid, mismatched, or already used.",
+                "Use the documented application or administrative migration command.",
+            )
+        _MIGRATION_EXECUTIONS.pop(capability)
+
+    valid = (
+        operation == execution.operation
+        and isinstance(database_url, str)
+        and isinstance(target, str)
+        and target == execution.target_revision
+        and isinstance(actual_target, str)
+        and actual_target == execution.target_revision
+    )
+    if valid:
+        try:
+            valid = _migration_database_identity(database_url) == execution.database_identity
+        except SchemaError:
+            valid = False
+    if valid and operation == "downgrade":
+        valid = execution.backup_receipt_identity is not None
+    elif valid:
+        valid = execution.backup_receipt_identity is None
+
+    if not valid:
+        raise SchemaError(
+            "migration_authorization_invalid",
+            "The migration execution context is missing, invalid, mismatched, or already used.",
+            "Use the documented application or administrative migration command.",
+        )
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -475,9 +662,9 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def backup_database(database_url: str, *, label: str) -> BackupRecord:
-    """Consistent, verified copy into `<db folder>/backups/`. Never overwrites a file.
-    Reads the source through a read-only connection."""
+def _create_verified_backup(database_url: str, *, label: str,
+                            register_receipt: bool) -> tuple[BackupRecord, object | None]:
+    """Create and verify a backup; optionally register a one-use private receipt."""
     path = sqlite_path(database_url)
     name = display_name(path)
     if not path.is_file():
@@ -506,7 +693,16 @@ def backup_database(database_url: str, *, label: str) -> BackupRecord:
         with (backups / "manifest.txt").open("a", encoding="utf-8", newline="\n") as manifest:
             manifest.write(f"{stamp}\t{record.file_name}\tsha256={record.sha256}\tsource={name}\t"
                            f"label={label}\trows={sum(source_counts.values())}\n")
-        return record
+        receipt = object() if register_receipt else None
+        if receipt is not None:
+            verified = _VerifiedBackup(
+                database_identity=_migration_database_identity(database_url),
+                backup_path=os.path.normcase(str(dest.resolve())),
+                backup_digest=record.sha256,
+            )
+            with _MIGRATION_EXECUTIONS_LOCK:
+                _VERIFIED_BACKUP_RECEIPTS[receipt] = verified
+        return record, receipt
     except BaseException as exc:
         if created and dest is not None and dest.exists():
             dest.unlink()  # our own incomplete copy; the source was never written to
@@ -515,6 +711,18 @@ def backup_database(database_url: str, *, label: str) -> BackupRecord:
         raise SchemaError("backup_failed",
                           f"Could not create a verified backup of '{name}' ({type(exc).__name__}). Nothing was changed.",
                           "Make sure the database folder is writable and has free space, then retry.") from None
+
+
+def backup_database(database_url: str, *, label: str) -> BackupRecord:
+    """Consistent, verified copy into `<db folder>/backups/`; returns reporting data only."""
+    record, _ = _create_verified_backup(database_url, label=label, register_receipt=False)
+    return record
+
+
+def _verified_backup_for_downgrade(database_url: str, *, label: str) -> tuple[BackupRecord, object]:
+    record, receipt = _create_verified_backup(database_url, label=label, register_receipt=True)
+    assert receipt is not None
+    return record, receipt
 
 
 def _locked_or_reraise(exc: OperationalError, path: Path) -> SchemaError:
@@ -572,8 +780,8 @@ def adopt_baseline(database_url: str, *, confirm: bool, script_location: Path | 
         before = schema_snapshot(conn)
     backup = backup_database(database_url, label="pre-adoption")
     try:
-        command.stamp(alembic_config(database_url, script_location=script_location,
-                                     busy_timeout_ms=busy_timeout_ms), BASELINE_REVISION)
+        _run_alembic("stamp", database_url, BASELINE_REVISION, script_location=script_location,
+                     busy_timeout_ms=busy_timeout_ms)
     except OperationalError as exc:
         raise _locked_or_reraise(exc, path) from None
 
@@ -747,10 +955,11 @@ def downgrade_database(database_url: str, target: str, *, confirm: bool, script_
     if not confirm or not plan.steps:
         return DowngradeResult(plan, False)
     path = sqlite_path(database_url)
-    backup = backup_database(database_url, label=f"pre-downgrade-{plan.current}")
+    backup, receipt = _verified_backup_for_downgrade(
+        database_url, label=f"pre-downgrade-{plan.current}")
     try:
-        command.downgrade(alembic_config(database_url, script_location=script_location,
-                                         busy_timeout_ms=busy_timeout_ms), target)
+        _run_alembic("downgrade", database_url, target, script_location=script_location,
+                     busy_timeout_ms=busy_timeout_ms, receipt=receipt)
     except OperationalError as exc:
         raise _locked_or_reraise(exc, path) from None
     except SchemaError:
@@ -760,6 +969,8 @@ def downgrade_database(database_url: str, target: str, *, confirm: bool, script_
                           f"The downgrade of '{plan.name}' was refused or failed ({type(exc).__name__}: "
                           f"{str(exc)[:200]}); its transaction was rolled back and the database is unchanged.",
                           f"The backup {backup.file_name} was kept. Run `python -m app.db_admin status`.") from None
+    finally:
+        _discard_verified_backup_receipt(receipt)
 
     expected = revision_snapshot(target, script_location)
     expected_rows = {t: n for t, n in backup.row_counts.items() if t not in plan.tables}

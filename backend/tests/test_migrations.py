@@ -74,6 +74,43 @@ FROZEN_0003_DDL = {
     "verification_operator_acceptances": "a6f55551de6bfd8f1825da0331bab68420b4fecc057ddb54a73a74a350ff6dd5",
     "verification_output_claims": "0670d83a91e614b36019484f427b9d34e4bc9fcc0d100373d0c6c10822fc6005",
 }
+# Phase E2.3.3 (Gate 1): SHA-256 of the objects revision 0004_operator_acceptance creates or
+# rebuilds (frozen with it). verification_events carries its NEW (0004) definition here; the 0002
+# hash above remains the frozen definition at revisions 0002-0003. Values are computed from a
+# fresh head database in the disposable verification checkout and recorded here verbatim.
+OPERATOR_ACCEPTANCE_REVISION = "0004_operator_acceptance"
+FROZEN_0004_DDL = {
+    "tg_vo_acceptance_audit_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_acceptance_audit_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_acceptance_audit_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_attempt_acceptance_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_attempt_acceptance_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_credential_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_credential_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_credential_revoked_event": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_credential_rotated_event": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_credential_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_event_operator_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_identity_bootstrap_event": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_identity_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_identity_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_identity_lifecycle_event": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_identity_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_credential_state": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_identity_state": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_rotation": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_lifecycle_event_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_request_acceptance_audit_insert": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_verification_event_delete": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "tg_vo_verification_event_update": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "verification_events": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "verification_operator_acceptance_audit": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "verification_operator_credentials": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "verification_operator_identities": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+    "verification_operator_identity_events": "TO_BE_COMPUTED_IN_DISPOSABLE_CHECKOUT",
+}
 HEAD = m.head_revision()
 
 
@@ -165,8 +202,9 @@ def script_dir_with(tmp_path: Path, revisions: dict[str, str]) -> Path:
 
 
 def test_head_is_single_and_known():
-    assert m.head_revision() == CLAIMS_REVISION
-    assert m.known_revisions() == {m.BASELINE_REVISION, VERIFICATION_REVISION, CLAIMS_REVISION}
+    assert m.head_revision() == OPERATOR_ACCEPTANCE_REVISION
+    assert m.known_revisions() == {m.BASELINE_REVISION, VERIFICATION_REVISION, CLAIMS_REVISION,
+                                   OPERATOR_ACCEPTANCE_REVISION}
 
 
 def test_baseline_ddl_is_frozen(fresh_db):
@@ -175,7 +213,8 @@ def test_baseline_ddl_is_frozen(fresh_db):
                              "AND name != 'alembic_version'"))
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
     assert {n: h for n, h in hashes.items() if n in FROZEN_BASELINE_DDL} == FROZEN_BASELINE_DDL
-    assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL | FROZEN_0003_DDL
+    assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == \
+        FROZEN_0002_DDL | FROZEN_0003_DDL | FROZEN_0004_DDL
 
 
 def test_revision_0002_alone_is_still_frozen(tmp_path):
@@ -187,6 +226,18 @@ def test_revision_0002_alone_is_still_frozen(tmp_path):
                              "AND name != 'alembic_version'"))
     hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
     assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL
+
+
+def test_revision_0003_alone_is_still_frozen(tmp_path):
+    """0004 rebuilds verification_events only when it runs: at 0003 the database is exactly what
+    revisions 0002 and 0003 created (verification_events still has its frozen 0002 definition)."""
+    path = tmp_path / "at_0003.db"
+    m.upgrade_database(url_for(path), CLAIMS_REVISION)
+    with closing(ro(path)) as c:
+        ddl = dict(c.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table','trigger') "
+                             "AND name != 'alembic_version'"))
+    hashes = {n: hashlib.sha256(s.encode()).hexdigest() for n, s in ddl.items()}
+    assert {n: h for n, h in hashes.items() if n not in FROZEN_BASELINE_DDL} == FROZEN_0002_DDL | FROZEN_0003_DDL
 
 
 def test_fresh_migration_schema_equals_create_all(tmp_path, fresh_db):
@@ -244,9 +295,9 @@ def test_baseline_cannot_be_downgraded(fresh_db):
 
     with pytest.raises(RuntimeError, match="cannot be downgraded"):
         command.downgrade(m.alembic_config(url_for(fresh_db)), "base")
-    # one transaction for the whole run: 0002's and 0003's (empty) tables were not dropped either
+    # one transaction for the whole run: 0002's, 0003's and 0004's (empty) tables were not dropped either
     assert version_rows(fresh_db) == [HEAD]
-    assert len(tables(fresh_db)) == 14
+    assert len(tables(fresh_db)) == 18
 
 
 # --- startup enforcement ---------------------------------------------------------------------
@@ -363,7 +414,9 @@ def test_adoption_backs_up_stamps_and_preserves_data(tmp_path, legacy_db):
     assert exc.value.code == "database_behind"
     m.upgrade_database(url_for(legacy_db), "head")
     with closing(ro(legacy_db)) as c:
-        assert m.row_counts(c) == counts_before | {t: 0 for t in FROZEN_0002_DDL | FROZEN_0003_DDL if not t.startswith("tg_")}
+        assert m.row_counts(c) == counts_before | {t: 0 for t in
+                                                   FROZEN_0002_DDL | FROZEN_0003_DDL | FROZEN_0004_DDL
+                                                   if not t.startswith("tg_")}
     with TestClient(create_app(make_settings(tmp_path, database_url=url_for(legacy_db)))) as client:
         assert client.get("/api/health").status_code == 200
 

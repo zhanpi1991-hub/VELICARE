@@ -8,6 +8,11 @@ demo database.
 
 The operator-acceptance write path is exercised here in SQL only: in E2.3.1 the service still
 refuses operator acceptance on the SQL store (Phase E2.3.3 wires it).
+
+This file tests revision 0003 and is therefore pinned at 0003 (`head_db`, and the direct
+0002 -> 0003 upgrade assertions): at 0004 an inserting-acceptance request without its audit row is
+rightly refused by `tg_vo_request_acceptance_audit_insert`, which is not what this revision's
+tests are about. Tests of 0004 itself live in test_operator_acceptance_schema.py.
 """
 
 from __future__ import annotations
@@ -64,8 +69,9 @@ def seed(p: Path, intents=INTENTS) -> None:
 
 @pytest.fixture
 def head_db(tmp_path) -> Path:
+    # Pinned at this file's subject revision (0003), not at schema head: see the module docstring.
     p = tmp_path / "head.db"
-    m.upgrade_database(url(p), "head")
+    m.upgrade_database(url(p), V3)
     seed(p)
     return p
 
@@ -187,7 +193,7 @@ def test_upgrade_from_0002_keeps_every_row_and_reaches_the_exact_head_schema(e22
         before = {t: c.execute(f'SELECT * FROM "{t}" ORDER BY 1').fetchall() for t in m.user_tables(c)
                   if t != m.VERSION_TABLE}
     assert m.upgrade_preflight(url(e22_db)).ok
-    m.upgrade_database(url(e22_db), "head")
+    m.upgrade_database(url(e22_db), V3)
     with closing(m.read_only_connection(e22_db)) as c:
         assert [r[0] for r in c.execute("SELECT version_num FROM alembic_version")] == [V3]
         assert m.diff_snapshots(m.revision_snapshot(V3), m.schema_snapshot(c)) == []
@@ -203,7 +209,7 @@ def test_admin_upgrade_preflight_then_confirm(e22_db, capsys):
     assert "preflight passed" in capsys.readouterr().out and sha(e22_db) == before
     assert db_admin.main(["upgrade", "--confirm"], database_url=url(e22_db)) == 0
     out = capsys.readouterr().out
-    assert f"upgraded verification.db from {V2} to {V3}" in out
+    assert f"upgraded verification.db from {V2} to {m.head_revision()}" in out
     assert len(list((e22_db.parent / "backups").glob(f"*pre-upgrade-{V2}.db"))) == 1
 
 

@@ -305,11 +305,18 @@ class VerificationEvent(Base):
     from_state: Mapped[str] = mapped_column(String(20))
     to_state: Mapped[str] = mapped_column(String(20))
     reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Phase E2.3.3 (revision 0004): the accepting operator request this event resolves, when any.
+    # Decline events and verifier/clock events carry NULL here.
+    operator_request_hash: Mapped[str | None] = mapped_column(
+        String(64), ForeignKey("verification_operator_requests.key_hash", name="fk_ve_operator_request_hash"),
+        nullable=True)
 
     __table_args__ = (
         CheckConstraint("actor IN ('verifier','clock','operator')", name="ck_ve_actor"),
         CheckConstraint("action IN ('verification.transition','verification.review_resolved')", name="ck_ve_action"),
         Index("ix_ve_intent", "intent_id", "id"),
+        Index("ux_ve_operator_request_hash", "operator_request_hash", unique=True,
+              sqlite_where=text("operator_request_hash IS NOT NULL")),
     )
 
 
@@ -511,3 +518,438 @@ for _statement in OUTPUT_CLAIM_TRIGGERS:
     _on = _statement.split(" ON ", 1)[1].split()[0]
     _owner = VerificationOperatorAcceptance if _on == "verification_operator_acceptances" else VerificationOutputClaim
     event.listen(_owner.__table__, "after_create", DDL(_statement))
+
+
+# --- Phase E2.3.3: operator identity, credentials, lifecycle evidence, acceptance audit (0004) -----
+# The DDL here must equal migrations/versions/0004_operator_acceptance.py byte for byte (tests
+# compare them). Gate 1 is schema only: no store/service/API behavior uses these tables yet, and
+# production acceptance stays disabled. Timestamps are strict UTC text (`YYYY-MM-DDTHH:MM:SSZ`),
+# enforced by the _UTC20 CHECKs; the application (Gate 2+) writes that format explicitly.
+
+_UTC20 = (
+    "(typeof({c}) = 'text' AND length({c}) = 20 AND substr({c}, 5, 1) = '-' AND substr({c}, 8, 1) = '-' "
+    "AND substr({c}, 11, 1) = 'T' AND substr({c}, 14, 1) = ':' AND substr({c}, 17, 1) = ':' "
+    "AND substr({c}, 20, 1) = 'Z' AND substr({c}, 1, 4) GLOB '[0-9][0-9][0-9][0-9]' "
+    "AND substr({c}, 6, 2) GLOB '[0-9][0-9]' AND substr({c}, 9, 2) GLOB '[0-9][0-9]' "
+    "AND substr({c}, 12, 2) GLOB '[0-9][0-9]' AND substr({c}, 15, 2) GLOB '[0-9][0-9]' "
+    "AND substr({c}, 18, 2) GLOB '[0-9][0-9]' "
+    "AND CAST(substr({c}, 1, 4) AS INTEGER) BETWEEN 1 AND 9999 "
+    "AND CAST(substr({c}, 12, 2) AS INTEGER) BETWEEN 0 AND 23 "
+    "AND CAST(substr({c}, 15, 2) AS INTEGER) BETWEEN 0 AND 59 "
+    "AND CAST(substr({c}, 18, 2) AS INTEGER) BETWEEN 0 AND 59 "
+    "AND CASE CAST(substr({c}, 6, 2) AS INTEGER) "
+    "WHEN 1 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 2 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 28 OR "
+    "(CAST(substr({c}, 9, 2) AS INTEGER) = 29 AND "
+    "((CAST(substr({c}, 1, 4) AS INTEGER) % 4 = 0 AND CAST(substr({c}, 1, 4) AS INTEGER) % 100 != 0) "
+    "OR CAST(substr({c}, 1, 4) AS INTEGER) % 400 = 0)) "
+    "WHEN 3 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 4 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 30 "
+    "WHEN 5 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 6 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 30 "
+    "WHEN 7 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 8 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 9 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 30 "
+    "WHEN 10 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 "
+    "WHEN 11 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 30 "
+    "WHEN 12 THEN CAST(substr({c}, 9, 2) AS INTEGER) BETWEEN 1 AND 31 ELSE 0 END "
+    "AND strftime('%Y-%m-%dT%H:%M:%SZ', {c}) IS NOT NULL "
+    "AND strftime('%Y-%m-%dT%H:%M:%SZ', {c}) = {c})"
+)
+
+
+class VerificationOperatorIdentity(Base):
+    """The single MVP operator identity. Permanent row; status moves only through the lifecycle
+    triggers (active <-> disabled, -> revoked terminal)."""
+
+    __tablename__ = "verification_operator_identities"
+
+    operator_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    status: Mapped[str] = mapped_column(String(10))
+    acceptance_capability: Mapped[int] = mapped_column(Integer)
+    lifecycle_revision: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+    __table_args__ = (
+        CheckConstraint("typeof(operator_id) = 'text' AND length(operator_id) = 36", name="ck_voi_id"),
+        CheckConstraint("status IN ('active', 'disabled', 'revoked')", name="ck_voi_status"),
+        CheckConstraint("acceptance_capability IN (0, 1)", name="ck_voi_capability"),
+        CheckConstraint("typeof(lifecycle_revision) = 'integer' AND lifecycle_revision >= 0",
+                        name="ck_voi_revision"),
+        CheckConstraint("(status = 'active' AND acceptance_capability = 1) "
+                        "OR (status IN ('disabled', 'revoked') AND acceptance_capability = 0)",
+                        name="ck_voi_shape"),
+    )
+
+
+class VerificationOperatorCredential(Base):
+    """One row per operator credential generation. Only the domain-separated SHA-256 digest is
+    stored, never the raw bearer value. Permanent; revocation is terminal."""
+
+    __tablename__ = "verification_operator_credentials"
+
+    credential_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    operator_id: Mapped[str] = mapped_column(String(36), ForeignKey("verification_operator_identities.operator_id"))
+    credential_digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[str] = mapped_column(String(20))
+    revoked_at: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    replaces_credential_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("verification_operator_credentials.credential_id"), nullable=True)
+    lifecycle_revision: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+    __table_args__ = (
+        CheckConstraint("typeof(credential_id) = 'text' AND length(credential_id) = 36",
+                        name="ck_vo_cred_id"),
+        CheckConstraint("typeof(credential_digest) = 'text' AND length(credential_digest) = 64 "
+                        "AND credential_digest NOT GLOB '*[^0-9a-f]*'", name="ck_vo_cred_digest"),
+        CheckConstraint("typeof(lifecycle_revision) = 'integer' AND lifecycle_revision >= 0",
+                        name="ck_vo_cred_revision"),
+        CheckConstraint(_UTC20.format(c="created_at"), name="ck_vo_cred_created"),
+        CheckConstraint(f"revoked_at IS NULL OR {_UTC20.format(c='revoked_at')}", name="ck_vo_cred_revoked"),
+        Index("ux_vo_credential_digest", "credential_digest", unique=True),
+        Index("ux_vo_one_active_credential", "operator_id", unique=True,
+              sqlite_where=text("revoked_at IS NULL")),
+        Index("ux_vo_replacement_pair", "replaces_credential_id", unique=True,
+              sqlite_where=text("replaces_credential_id IS NOT NULL")),
+    )
+
+
+class VerificationOperatorIdentityEvent(Base):
+    """Append-only lifecycle evidence (`local_admin` actor). Immutable by trigger."""
+
+    __tablename__ = "verification_operator_identity_events"
+
+    event_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    operator_id: Mapped[str] = mapped_column(String(36), ForeignKey("verification_operator_identities.operator_id"))
+    credential_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("verification_operator_credentials.credential_id"), nullable=True)
+    related_credential_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("verification_operator_credentials.credential_id"), nullable=True)
+    identity_lifecycle_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    credential_lifecycle_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actor: Mapped[str] = mapped_column(String(20))
+    action: Mapped[str] = mapped_column(String(40))
+    at: Mapped[str] = mapped_column(String(20))
+
+    __table_args__ = (
+        CheckConstraint("actor IN ('local_admin')", name="ck_voe_actor"),
+        CheckConstraint("action IN ('first_operator_bootstrapped', 'identity_disabled', 'identity_enabled', "
+                        "'identity_revoked', 'credential_revoked', 'credential_rotated')", name="ck_voe_action"),
+        CheckConstraint(_UTC20.format(c="at"), name="ck_voe_at"),
+        CheckConstraint("identity_lifecycle_revision IS NULL OR "
+                        "(typeof(identity_lifecycle_revision) = 'integer' AND identity_lifecycle_revision >= 0)",
+                        name="ck_voe_id_revision"),
+        CheckConstraint("credential_lifecycle_revision IS NULL OR "
+                        "(typeof(credential_lifecycle_revision) = 'integer' AND credential_lifecycle_revision >= 0)",
+                        name="ck_voe_cred_revision"),
+        CheckConstraint("(action = 'first_operator_bootstrapped' AND credential_id IS NULL "
+                        "AND related_credential_id IS NULL AND identity_lifecycle_revision IS 0 "
+                        "AND credential_lifecycle_revision IS NULL) "
+                        "OR (action IN ('identity_disabled', 'identity_enabled', 'identity_revoked') "
+                        "AND credential_id IS NULL AND related_credential_id IS NULL "
+                        "AND identity_lifecycle_revision IS NOT NULL AND credential_lifecycle_revision IS NULL) "
+                        "OR (action = 'credential_revoked' AND credential_id IS NOT NULL "
+                        "AND related_credential_id IS NULL AND identity_lifecycle_revision IS NULL "
+                        "AND credential_lifecycle_revision IS NOT NULL) "
+                        "OR (action = 'credential_rotated' AND credential_id IS NOT NULL "
+                        "AND related_credential_id IS NOT NULL AND identity_lifecycle_revision IS NULL "
+                        "AND credential_lifecycle_revision IS NULL)",
+                        name="ck_voe_shape"),
+        Index("ux_vo_identity_event_revision", "operator_id", "identity_lifecycle_revision", unique=True,
+              sqlite_where=text("identity_lifecycle_revision IS NOT NULL")),
+        Index("ux_vo_credential_revocation_revision", "credential_id", "credential_lifecycle_revision",
+              unique=True, sqlite_where=text("action = 'credential_revoked'")),
+        Index("ux_vo_rotation_new_credential", "related_credential_id", unique=True,
+              sqlite_where=text("action = 'credential_rotated'")),
+    )
+
+
+class VerificationOperatorAcceptanceAudit(Base):
+    """Operator/credential/source-attempt attribution for one acceptance (`key_hash` PK).
+    Written after the acceptance and before its request in the same transaction (FK to the
+    request is checked at COMMIT). Immutable by trigger."""
+
+    __tablename__ = "verification_operator_acceptance_audit"
+
+    key_hash: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("verification_operator_acceptances.key_hash", onupdate="RESTRICT", ondelete="RESTRICT"),
+        ForeignKey("verification_operator_requests.key_hash", deferrable=True, initially="DEFERRED"),
+        primary_key=True)
+    operator_id: Mapped[str] = mapped_column(String(36), ForeignKey("verification_operator_identities.operator_id"))
+    credential_id: Mapped[str] = mapped_column(String(36), ForeignKey("verification_operator_credentials.credential_id"))
+    source_attempt_id: Mapped[str] = mapped_column(String(36), ForeignKey("verification_attempts.attempt_id"))
+
+
+_VA_ELIGIBLE = (
+    "((va.status = 'confirmed' AND va.outcome IN ('applied', 'no_change') AND va.output_pool = 4 "
+    "AND va.txid IS NOT NULL AND va.output_index IS NOT NULL AND va.mined_height IS NOT NULL "
+    "AND va.confirmations IS NOT NULL AND va.confirmations >= 1 AND va.reason = 'ok' AND va.retry = 'none' "
+    "AND ((va.outcome = 'no_change' AND va.transition_from IS NULL AND va.transition_to IS NULL) "
+    "OR (va.outcome = 'applied' AND va.transition_from = 'confirmed' AND va.transition_to = 'review'))) "
+    "OR (va.status = 'pending' AND va.outcome = 'no_change' AND va.output_pool = 4 "
+    "AND va.txid IS NOT NULL AND va.output_index IS NOT NULL AND va.transition_from IS NULL "
+    "AND va.transition_to IS NULL AND va.retry = 'later' "
+    "AND ((va.reason = 'unmined' AND va.mined_height IS NULL AND va.confirmations IS NULL) "
+    "OR (va.reason IN ('scan_incomplete', 'insufficient_confirmations') "
+    "AND va.mined_height IS NOT NULL AND va.confirmations IS NOT NULL))) "
+    "OR (va.status = 'pending' AND va.outcome = 'applied' AND va.output_pool = 4 "
+    "AND va.txid IS NOT NULL AND va.output_index IS NOT NULL AND va.retry = 'later' "
+    "AND va.transition_from IN ('awaiting_payment', 'pending', 'expired', 'confirmed') "
+    "AND va.transition_to = 'review' "
+    "AND ((va.reason = 'unmined' AND va.mined_height IS NULL AND va.confirmations IS NULL) "
+    "OR (va.reason IN ('scan_incomplete', 'insufficient_confirmations') "
+    "AND va.mined_height IS NOT NULL AND va.confirmations IS NOT NULL))) "
+    "OR (va.status = 'rejected' AND va.output_pool = 4 AND va.txid IS NOT NULL "
+    "AND va.output_index IS NOT NULL AND va.confirmations IS NULL "
+    "AND va.reason IN ('wrong_pool', 'wrong_receiving_account', 'not_an_external_receipt', 'underpaid', "
+    "'overpaid_needs_review', 'intent_expired_payment_needs_review', 'mined_before_intent_created') "
+    "AND va.retry = 'operator' "
+    "AND ((va.outcome = 'no_change' AND va.transition_from IS NULL AND va.transition_to IS NULL) "
+    "OR (va.outcome = 'applied' AND va.transition_from IN ('awaiting_payment', 'pending', 'expired', 'confirmed') "
+    "AND va.transition_to = 'review'))))"
+)
+
+OPERATOR_ACCEPTANCE_TRIGGERS = (
+    # -- lifecycle evidence immutability ----------------------------------------------------------
+    "CREATE TRIGGER tg_vo_lifecycle_event_update BEFORE UPDATE ON verification_operator_identity_events "
+    "BEGIN SELECT RAISE(ABORT, 'lifecycle evidence immutable'); END",
+    "CREATE TRIGGER tg_vo_lifecycle_event_delete BEFORE DELETE ON verification_operator_identity_events "
+    "BEGIN SELECT RAISE(ABORT, 'lifecycle evidence immutable'); END",
+    "CREATE TRIGGER tg_vo_lifecycle_event_insert BEFORE INSERT ON verification_operator_identity_events "
+    "WHEN NOT ("
+    "(NEW.action = 'first_operator_bootstrapped' AND NEW.actor = 'local_admin' "
+    "AND NEW.credential_id IS NULL AND NEW.related_credential_id IS NULL "
+    "AND NEW.identity_lifecycle_revision IS 0 AND NEW.credential_lifecycle_revision IS NULL) "
+    "OR (NEW.action IN ('identity_disabled', 'identity_enabled', 'identity_revoked') "
+    "AND NEW.actor = 'local_admin' AND NEW.credential_id IS NULL AND NEW.related_credential_id IS NULL "
+    "AND NEW.identity_lifecycle_revision IS NOT NULL AND NEW.credential_lifecycle_revision IS NULL) "
+    "OR (NEW.action = 'credential_revoked' AND NEW.actor = 'local_admin' "
+    "AND NEW.credential_id IS NOT NULL AND NEW.related_credential_id IS NULL "
+    "AND NEW.identity_lifecycle_revision IS NULL AND NEW.credential_lifecycle_revision IS NOT NULL) "
+    "OR (NEW.action = 'credential_rotated' AND NEW.actor = 'local_admin' "
+    "AND NEW.credential_id IS NOT NULL AND NEW.related_credential_id IS NOT NULL "
+    "AND NEW.identity_lifecycle_revision IS NULL AND NEW.credential_lifecycle_revision IS NULL)) "
+    "BEGIN SELECT RAISE(ABORT, 'lifecycle event shape invalid'); END",
+    "CREATE TRIGGER tg_vo_lifecycle_event_identity_state BEFORE INSERT ON verification_operator_identity_events "
+    "WHEN NEW.action IN ('identity_disabled', 'identity_enabled', 'identity_revoked') "
+    "AND NOT EXISTS (SELECT 1 FROM verification_operator_identities i "
+    "WHERE i.operator_id = NEW.operator_id AND i.lifecycle_revision = NEW.identity_lifecycle_revision "
+    "AND ((NEW.action = 'identity_disabled' AND i.status = 'disabled' AND i.acceptance_capability = 0) "
+    "OR (NEW.action = 'identity_enabled' AND i.status = 'active' AND i.acceptance_capability = 1) "
+    "OR (NEW.action = 'identity_revoked' AND i.status = 'revoked' AND i.acceptance_capability = 0))) "
+    "BEGIN SELECT RAISE(ABORT, 'identity lifecycle event state mismatch'); END",
+    "CREATE TRIGGER tg_vo_lifecycle_event_credential_state BEFORE INSERT ON verification_operator_identity_events "
+    "WHEN NEW.action = 'credential_revoked' "
+    "AND NOT EXISTS (SELECT 1 FROM verification_operator_credentials c "
+    "WHERE c.credential_id = NEW.credential_id AND c.operator_id = NEW.operator_id "
+    "AND c.revoked_at IS NOT NULL AND c.lifecycle_revision = NEW.credential_lifecycle_revision) "
+    "BEGIN SELECT RAISE(ABORT, 'credential revoke event mismatch'); END",
+    # Aliases predecessor/successor (not old/new): SQLite resolves `new.`/`old.` to the trigger
+    # pseudo-tables, shadowing FROM aliases of the same name (see the 0004 migration).
+    "CREATE TRIGGER tg_vo_lifecycle_event_rotation BEFORE INSERT ON verification_operator_identity_events "
+    "WHEN NEW.action = 'credential_rotated' "
+    "AND NOT EXISTS (SELECT 1 FROM verification_operator_credentials predecessor "
+    "JOIN verification_operator_credentials successor ON successor.credential_id = NEW.related_credential_id "
+    "JOIN verification_operator_identities i ON i.operator_id = NEW.operator_id "
+    "WHERE predecessor.credential_id = NEW.credential_id AND predecessor.operator_id = NEW.operator_id "
+    "AND predecessor.revoked_at IS NOT NULL AND successor.operator_id = NEW.operator_id "
+    "AND successor.revoked_at IS NULL "
+    "AND successor.replaces_credential_id = predecessor.credential_id AND i.status = 'active' "
+    "AND i.acceptance_capability = 1) "
+    "BEGIN SELECT RAISE(ABORT, 'credential rotation event mismatch'); END",
+    # -- identity lifecycle ------------------------------------------------------------------------
+    "CREATE TRIGGER tg_vo_identity_insert BEFORE INSERT ON verification_operator_identities "
+    "WHEN NEW.status IS NOT 'active' OR NEW.acceptance_capability IS NOT 1 "
+    "OR NEW.lifecycle_revision IS NOT 0 OR EXISTS (SELECT 1 FROM verification_operator_identities) "
+    "BEGIN SELECT RAISE(ABORT, 'identity bootstrap invalid'); END",
+    "CREATE TRIGGER tg_vo_identity_update BEFORE UPDATE ON verification_operator_identities "
+    "WHEN NEW.operator_id IS NOT OLD.operator_id OR NOT ("
+    "(NEW.status IS OLD.status AND NEW.acceptance_capability IS OLD.acceptance_capability "
+    "AND NEW.lifecycle_revision IS OLD.lifecycle_revision) "
+    "OR (OLD.status = 'active' AND NEW.status = 'disabled' AND OLD.acceptance_capability = 1 "
+    "AND NEW.acceptance_capability = 0 AND NEW.lifecycle_revision = OLD.lifecycle_revision + 1) "
+    "OR (OLD.status = 'disabled' AND NEW.status = 'active' AND OLD.acceptance_capability = 0 "
+    "AND NEW.acceptance_capability = 1 AND NEW.lifecycle_revision = OLD.lifecycle_revision + 1) "
+    "OR (OLD.status = 'active' AND NEW.status = 'revoked' AND OLD.acceptance_capability = 1 "
+    "AND NEW.acceptance_capability = 0 AND NEW.lifecycle_revision = OLD.lifecycle_revision + 1) "
+    "OR (OLD.status = 'disabled' AND NEW.status = 'revoked' AND OLD.acceptance_capability = 0 "
+    "AND NEW.acceptance_capability = 0 AND NEW.lifecycle_revision = OLD.lifecycle_revision + 1)) "
+    "BEGIN SELECT RAISE(ABORT, 'identity lifecycle transition invalid'); END",
+    "CREATE TRIGGER tg_vo_identity_delete BEFORE DELETE ON verification_operator_identities "
+    "BEGIN SELECT RAISE(ABORT, 'identity records are permanent'); END",
+    "CREATE TRIGGER tg_vo_identity_lifecycle_event AFTER UPDATE OF status, acceptance_capability "
+    "ON verification_operator_identities WHEN OLD.status IS NOT NEW.status "
+    "BEGIN INSERT INTO verification_operator_identity_events "
+    "(event_id, operator_id, credential_id, related_credential_id, identity_lifecycle_revision, "
+    "credential_lifecycle_revision, actor, action, at) VALUES "
+    "(lower(hex(randomblob(16))), NEW.operator_id, NULL, NULL, NEW.lifecycle_revision, NULL, "
+    "'local_admin', CASE WHEN OLD.status = 'active' AND NEW.status = 'disabled' "
+    "THEN 'identity_disabled' WHEN OLD.status = 'disabled' AND NEW.status = 'active' "
+    "THEN 'identity_enabled' WHEN OLD.status IN ('active', 'disabled') AND NEW.status = 'revoked' "
+    "THEN 'identity_revoked' END, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')); END",
+    "CREATE TRIGGER tg_vo_identity_bootstrap_event AFTER INSERT ON verification_operator_identities "
+    "BEGIN INSERT INTO verification_operator_identity_events "
+    "(event_id, operator_id, credential_id, related_credential_id, identity_lifecycle_revision, "
+    "credential_lifecycle_revision, actor, action, at) VALUES "
+    "(lower(hex(randomblob(16))), NEW.operator_id, NULL, NULL, 0, NULL, 'local_admin', "
+    "'first_operator_bootstrapped', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')); END",
+    # -- credential lifecycle ----------------------------------------------------------------------
+    "CREATE TRIGGER tg_vo_credential_insert BEFORE INSERT ON verification_operator_credentials "
+    "WHEN NOT EXISTS (SELECT 1 FROM verification_operator_identities i "
+    "WHERE i.operator_id = NEW.operator_id AND i.status = 'active' AND i.acceptance_capability = 1) "
+    "OR NOT ("
+    "(NEW.replaces_credential_id IS NULL AND NEW.revoked_at IS NULL AND NEW.lifecycle_revision = 0 "
+    "AND NOT EXISTS (SELECT 1 FROM verification_operator_credentials existing "
+    "WHERE existing.operator_id = NEW.operator_id)) "
+    "OR (NEW.replaces_credential_id IS NOT NULL AND NEW.revoked_at IS NULL AND NEW.lifecycle_revision = 0 "
+    "AND EXISTS (SELECT 1 FROM verification_operator_credentials old "
+    "WHERE old.credential_id = NEW.replaces_credential_id AND old.operator_id = NEW.operator_id "
+    "AND old.revoked_at IS NOT NULL) "
+    "AND NOT EXISTS (SELECT 1 FROM verification_operator_credentials active "
+    "WHERE active.operator_id = NEW.operator_id AND active.revoked_at IS NULL))) "
+    "BEGIN SELECT RAISE(ABORT, 'credential insertion invalid'); END",
+    "CREATE TRIGGER tg_vo_credential_update BEFORE UPDATE ON verification_operator_credentials "
+    "WHEN NEW.credential_id IS NOT OLD.credential_id OR NEW.operator_id IS NOT OLD.operator_id "
+    "OR NEW.credential_digest IS NOT OLD.credential_digest OR NEW.created_at IS NOT OLD.created_at "
+    "OR NEW.replaces_credential_id IS NOT OLD.replaces_credential_id "
+    "OR NOT ((NEW.revoked_at IS OLD.revoked_at AND NEW.lifecycle_revision IS OLD.lifecycle_revision) "
+    "OR (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL "
+    "AND NEW.lifecycle_revision = OLD.lifecycle_revision + 1)) "
+    "BEGIN SELECT RAISE(ABORT, 'credential lifecycle immutability invalid'); END",
+    "CREATE TRIGGER tg_vo_credential_delete BEFORE DELETE ON verification_operator_credentials "
+    "BEGIN SELECT RAISE(ABORT, 'credential records are permanent'); END",
+    "CREATE TRIGGER tg_vo_credential_revoked_event AFTER UPDATE OF revoked_at "
+    "ON verification_operator_credentials WHEN OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL "
+    "BEGIN INSERT INTO verification_operator_identity_events "
+    "(event_id, operator_id, credential_id, related_credential_id, identity_lifecycle_revision, "
+    "credential_lifecycle_revision, actor, action, at) VALUES "
+    "(lower(hex(randomblob(16))), NEW.operator_id, NEW.credential_id, NULL, NULL, "
+    "NEW.lifecycle_revision, 'local_admin', 'credential_revoked', NEW.revoked_at); END",
+    "CREATE TRIGGER tg_vo_credential_rotated_event AFTER INSERT ON verification_operator_credentials "
+    "WHEN NEW.replaces_credential_id IS NOT NULL "
+    "BEGIN INSERT INTO verification_operator_identity_events "
+    "(event_id, operator_id, credential_id, related_credential_id, identity_lifecycle_revision, "
+    "credential_lifecycle_revision, actor, action, at) VALUES "
+    "(lower(hex(randomblob(16))), NEW.operator_id, NEW.replaces_credential_id, NEW.credential_id, "
+    "NULL, NULL, 'local_admin', 'credential_rotated', strftime('%Y-%m-%dT%H:%M:%SZ', 'now')); END",
+    # -- acceptance audit --------------------------------------------------------------------------
+    f"CREATE TRIGGER tg_vo_acceptance_audit_insert BEFORE INSERT ON verification_operator_acceptance_audit "
+    f"WHEN NOT EXISTS (SELECT 1 FROM verification_operator_acceptances x "
+    f"JOIN donation_verifications d ON d.intent_id = x.intent_id "
+    f"JOIN verification_attempts va ON va.attempt_id = NEW.source_attempt_id "
+    f"JOIN verification_operator_credentials c ON c.credential_id = NEW.credential_id "
+    f"JOIN verification_operator_identities i ON i.operator_id = NEW.operator_id "
+    f"WHERE x.key_hash = NEW.key_hash AND d.intent_id = x.intent_id AND d.state = 'review' "
+    f"AND d.last_result_attempt_id = NEW.source_attempt_id AND d.seen_txid IS x.accepted_txid "
+    f"AND d.seen_output_pool IS x.accepted_output_pool AND d.seen_output_index IS x.accepted_output_index "
+    f"AND va.intent_id = d.intent_id AND va.finished_at IS NOT NULL AND va.txid IS d.seen_txid "
+    f"AND va.output_pool IS d.seen_output_pool AND va.output_index IS d.seen_output_index "
+    f"AND c.operator_id = i.operator_id AND c.revoked_at IS NULL AND i.status = 'active' "
+    f"AND i.acceptance_capability = 1 "
+    f"AND (d.review_reason IS NULL OR d.review_reason NOT IN ('payment_identity_changed', "
+    f"'confirmed_payment_moved', 'multiple_outputs_carry_reference')) AND {_VA_ELIGIBLE}) "
+    f"BEGIN SELECT RAISE(ABORT, 'acceptance audit invalid'); END",
+    "CREATE TRIGGER tg_vo_acceptance_audit_update BEFORE UPDATE ON verification_operator_acceptance_audit "
+    "BEGIN SELECT RAISE(ABORT, 'acceptance audit immutable'); END",
+    "CREATE TRIGGER tg_vo_acceptance_audit_delete BEFORE DELETE ON verification_operator_acceptance_audit "
+    "BEGIN SELECT RAISE(ABORT, 'acceptance audit immutable'); END",
+    "CREATE TRIGGER tg_vo_request_acceptance_audit_insert BEFORE INSERT ON verification_operator_requests "
+    "WHEN NEW.accept = 1 AND NOT EXISTS (SELECT 1 FROM verification_operator_acceptance_audit a "
+    "JOIN verification_operator_acceptances x ON x.key_hash = a.key_hash "
+    "JOIN donation_verifications d ON d.intent_id = x.intent_id "
+    "WHERE a.key_hash = NEW.key_hash AND x.intent_id = NEW.intent_id AND d.intent_id = NEW.intent_id "
+    "AND d.state = 'review' AND d.version = NEW.expected_version "
+    "AND NEW.result_version = NEW.expected_version + 1 AND NEW.result_state = 'confirmed') "
+    "BEGIN SELECT RAISE(ABORT, 'acceptance request audit missing'); END",
+    # -- verification event link --------------------------------------------------------------------
+    f"CREATE TRIGGER tg_vo_event_operator_insert BEFORE INSERT ON verification_events WHEN "
+    f"((NEW.operator_request_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM verification_operator_requests r "
+    f"JOIN verification_operator_acceptances x ON x.key_hash = r.key_hash "
+    f"JOIN verification_operator_acceptance_audit a ON a.key_hash = r.key_hash "
+    f"JOIN verification_operator_identities i ON i.operator_id = a.operator_id "
+    f"JOIN verification_operator_credentials c ON c.credential_id = a.credential_id "
+    f"JOIN donation_verifications d ON d.intent_id = r.intent_id "
+    f"JOIN verification_attempts va ON va.attempt_id = a.source_attempt_id "
+    f"JOIN verification_output_claims voc ON voc.intent_id = r.intent_id "
+    f"AND voc.txid = d.claimed_txid AND voc.output_pool = d.claimed_output_pool "
+    f"AND voc.output_index = d.claimed_output_index "
+    f"WHERE r.key_hash IS NEW.operator_request_hash AND r.accept = 1 AND r.intent_id IS NEW.intent_id "
+    f"AND NEW.reason IS r.reason AND r.result_state = 'confirmed' AND r.outcome = 'operator_resolved' "
+    f"AND r.result_version = d.version AND r.expected_version + 1 = r.result_version "
+    f"AND x.intent_id = r.intent_id AND x.accepted_txid IS d.seen_txid "
+    f"AND x.accepted_output_pool IS d.seen_output_pool AND x.accepted_output_index IS d.seen_output_index "
+    f"AND d.state = 'confirmed' AND d.confirmation_method = 'operator_reviewed' "
+    f"AND d.claimed_txid IS x.accepted_txid AND d.claimed_output_pool IS x.accepted_output_pool "
+    f"AND d.claimed_output_index IS x.accepted_output_index AND d.last_result_attempt_id IS a.source_attempt_id "
+    f"AND c.operator_id = i.operator_id AND c.revoked_at IS NULL AND i.status = 'active' "
+    f"AND i.acceptance_capability = 1 AND va.intent_id = d.intent_id AND va.finished_at IS NOT NULL "
+    f"AND va.txid IS d.seen_txid AND va.output_pool IS d.seen_output_pool "
+    f"AND va.output_index IS d.seen_output_index "
+    f"AND ((voc.claimed_by = 'operator' AND voc.operator_request IS r.key_hash) "
+    f"OR (voc.claimed_by = 'operator' AND voc.operator_request IS NOT r.key_hash AND EXISTS "
+    f"(SELECT 1 FROM verification_operator_requests old_request "
+    f"JOIN verification_operator_acceptances old_acceptance ON old_acceptance.key_hash = old_request.key_hash "
+    f"WHERE old_request.key_hash = voc.operator_request AND old_request.accept = 1 "
+    f"AND old_request.intent_id = r.intent_id AND old_acceptance.intent_id = r.intent_id "
+    f"AND old_acceptance.accepted_txid = voc.txid AND old_acceptance.accepted_output_pool = voc.output_pool "
+    f"AND old_acceptance.accepted_output_index = voc.output_index)) "
+    f"OR (voc.claimed_by = 'verifier' AND EXISTS (SELECT 1 FROM verification_attempts claim_attempt "
+    f"WHERE claim_attempt.attempt_id = voc.attempt_id AND claim_attempt.intent_id = voc.intent_id "
+    f"AND claim_attempt.finished_at IS NOT NULL AND claim_attempt.outcome = 'applied' "
+    f"AND claim_attempt.status = 'confirmed' AND claim_attempt.transition_to = 'confirmed' "
+    f"AND claim_attempt.txid = voc.txid AND claim_attempt.output_pool = voc.output_pool "
+    f"AND claim_attempt.output_index = voc.output_index))) "
+    f"AND {_VA_ELIGIBLE})) "
+    f"OR (NEW.operator_request_hash IS NULL AND (NEW.actor IS 'operator' "
+    f"OR NEW.action IS 'verification.review_resolved') AND NOT (NEW.actor IS 'operator' "
+    f"AND NEW.action IS 'verification.review_resolved' AND NEW.from_state IS 'review' "
+    f"AND NEW.to_state IS 'expired')) "
+    f"OR (NEW.operator_request_hash IS NULL AND NEW.actor IS 'operator' "
+    f"AND NEW.action IS 'verification.review_resolved' AND NEW.from_state IS 'review' "
+    f"AND NEW.to_state IS 'expired' AND NOT EXISTS (SELECT 1 FROM verification_operator_requests r "
+    f"JOIN donation_verifications d ON d.intent_id = r.intent_id WHERE r.intent_id = NEW.intent_id "
+    f"AND r.accept = 0 AND r.result_state = 'expired' AND r.result_version = d.version "
+    f"AND r.expected_version + 1 = r.result_version AND NEW.reason IS r.reason AND d.state = 'expired' "
+    f"AND NOT EXISTS (SELECT 1 FROM verification_operator_acceptances x WHERE x.key_hash = r.key_hash) "
+    f"AND NOT EXISTS (SELECT 1 FROM verification_operator_acceptance_audit a "
+    f"WHERE a.key_hash = r.key_hash))) "
+    f"OR (NEW.operator_request_hash IS NOT NULL AND (NEW.actor IS NOT 'operator' "
+    f"OR NEW.action IS NOT 'verification.review_resolved' OR NEW.from_state IS NOT 'review' "
+    f"OR NEW.to_state IS NOT 'confirmed'))) "
+    f"BEGIN SELECT RAISE(ABORT, 'operator verification event invalid'); END",
+    "CREATE TRIGGER tg_vo_verification_event_update BEFORE UPDATE ON verification_events WHEN "
+    "((OLD.operator_request_hash IS NULL AND NEW.operator_request_hash IS NOT NULL) "
+    "OR (OLD.operator_request_hash IS NOT NULL AND NEW.operator_request_hash IS NULL) "
+    "OR OLD.operator_request_hash IS NOT NEW.operator_request_hash "
+    "OR (OLD.operator_request_hash IS NOT NULL AND (NEW.id IS NOT OLD.id "
+    "OR NEW.intent_id IS NOT OLD.intent_id OR NEW.at IS NOT OLD.at OR NEW.actor IS NOT OLD.actor "
+    "OR NEW.action IS NOT OLD.action OR NEW.from_state IS NOT OLD.from_state "
+    "OR NEW.to_state IS NOT OLD.to_state OR NEW.reason IS NOT OLD.reason))) "
+    "BEGIN SELECT RAISE(ABORT, 'verification event immutable'); END",
+    "CREATE TRIGGER tg_vo_verification_event_delete BEFORE DELETE ON verification_events "
+    "WHEN OLD.operator_request_hash IS NOT NULL "
+    "BEGIN SELECT RAISE(ABORT, 'linked verification event immutable'); END",
+    # -- audited source attempts are permanent -------------------------------------------------------
+    "CREATE TRIGGER tg_vo_attempt_acceptance_update BEFORE UPDATE ON verification_attempts "
+    "WHEN EXISTS (SELECT 1 FROM verification_operator_acceptance_audit a "
+    "WHERE a.source_attempt_id = OLD.attempt_id) "
+    "BEGIN SELECT RAISE(ABORT, 'audited source attempt immutable'); END",
+    "CREATE TRIGGER tg_vo_attempt_acceptance_delete BEFORE DELETE ON verification_attempts "
+    "WHEN EXISTS (SELECT 1 FROM verification_operator_acceptance_audit a "
+    "WHERE a.source_attempt_id = OLD.attempt_id) "
+    "BEGIN SELECT RAISE(ABORT, 'audited source attempt immutable'); END",
+)
+
+_OPERATOR_ACCEPTANCE_OWNERS = {
+    "verification_operator_identities": VerificationOperatorIdentity,
+    "verification_operator_credentials": VerificationOperatorCredential,
+    "verification_operator_identity_events": VerificationOperatorIdentityEvent,
+    "verification_operator_acceptance_audit": VerificationOperatorAcceptanceAudit,
+    "verification_events": VerificationEvent,
+    "verification_attempts": VerificationAttempt,
+    "verification_operator_requests": VerificationOperatorRequest,
+}
+
+for _statement in OPERATOR_ACCEPTANCE_TRIGGERS:
+    _on = _statement.split(" ON ", 1)[1].split()[0]
+    event.listen(_OPERATOR_ACCEPTANCE_OWNERS[_on].__table__, "after_create", DDL(_statement))

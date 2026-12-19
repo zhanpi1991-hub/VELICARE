@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
 from .config import Settings, get_settings
-from .db import init_engine, session_factory
+from .db import SharedTransactionManager, init_engine, session_factory
 from .migrations import ensure_schema
 from .models import Campaign, CampaignUpdate, Organization
 from .seed_data import CAMPAIGNS, ORGANIZATIONS, UPDATES
@@ -47,10 +47,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # (docs/architecture/E2_OPERATIONS.md).
         ensure_schema(settings.database_url)
         init_engine(settings.database_url)
-        seed(settings)
-        app.state.settings = settings
-        app.state.issuer_key = load_or_create_issuer_key(settings.data_dir)
-        yield
+        transaction_manager = SharedTransactionManager(settings.database_url)
+        app.state.transaction_manager = transaction_manager
+        try:
+            seed(settings)
+            app.state.settings = settings
+            app.state.issuer_key = load_or_create_issuer_key(settings.data_dir)
+            yield
+        finally:
+            transaction_manager.dispose()
+            app.state.transaction_manager = None
 
     app = FastAPI(title="VEILCARE API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(

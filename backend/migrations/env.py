@@ -1,11 +1,11 @@
 """Alembic environment for VEILCARE (Phase E2.1). SQLite only.
 
-This file is loaded by Alembic only when a command is run through `app.migrations` or
-`app.db_admin`, which supply the database URL programmatically. There is deliberately no
-`alembic.ini`, so no file can hold a database URL. Running the `alembic` command-line tool
-directly is not supported.
+Supported Alembic commands are run through `app.migrations` or `app.db_admin`, which supply the
+database URL programmatically and establish a private execution context. Direct Alembic invocation
+is rejected before opening the migration engine. There is deliberately no `alembic.ini`, so no
+file can hold a database URL.
 
-Each run (upgrade or stamp) is ONE SQLite transaction started with `BEGIN IMMEDIATE`:
+Each run (upgrade, stamp, or downgrade) is ONE SQLite transaction started with `BEGIN IMMEDIATE`:
 * the write lock is taken before anything is read, so a running backend cannot write midway;
 * if any step fails, every change of the run is rolled back, DDL included;
 * foreign-key enforcement is OFF during the run (batch mode recreates tables, and SQLite cannot
@@ -19,7 +19,12 @@ from alembic import context
 
 import app.models  # noqa: F401  (registers every table on Base.metadata)
 from app.db import Base
-from app.migrations import BUSY_TIMEOUT_MS, check_foreign_keys_after_step, migration_engine
+from app.migrations import (
+    BUSY_TIMEOUT_MS,
+    _validate_migration_execution,
+    check_foreign_keys_after_step,
+    migration_engine,
+)
 
 config = context.config
 
@@ -32,6 +37,14 @@ if not database_url:
         "No database URL supplied. Run migrations through `python -m app.db_admin`, "
         "not the alembic command-line tool."
     )
+
+operation = config.attributes.get("veilcare_migration_operation")
+target = config.attributes.get("veilcare_migration_target")
+try:
+    actual_target = context.get_revision_argument()
+except Exception:
+    actual_target = None
+_validate_migration_execution(config, operation, database_url, target, actual_target)
 
 engine = migration_engine(database_url, busy_timeout_ms=config.attributes.get("veilcare_busy_timeout_ms", BUSY_TIMEOUT_MS))
 try:

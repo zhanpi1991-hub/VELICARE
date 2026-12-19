@@ -7,11 +7,14 @@ No wallet, key, address, transaction or network is involved."""
 from __future__ import annotations
 
 import hashlib
+import inspect
 import shutil
 import sqlite3
 from contextlib import closing
+from contextvars import copy_context
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -38,8 +41,11 @@ from tests.verification_sql import (  # noqa: F401
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 OLD = NOW - timedelta(days=120)
 V2 = "0002_verification_state"
-V3 = "0003_output_claims"  # head since E2.3.1: downgrades below undo 0003 and 0002
+V3 = "0003_output_claims"
+V4 = "0004_operator_acceptance"  # head since E2.3.3 Gate 1: downgrades undo 0004, 0003 and 0002
 CLAIM_TABLES = ("verification_output_claims", "verification_operator_acceptances")
+OPERATOR_TABLES = ("verification_operator_identities", "verification_operator_credentials",
+                   "verification_operator_identity_events", "verification_operator_acceptance_audit")
 
 
 def url(db: Path) -> str:
@@ -392,17 +398,319 @@ def test_downgrade_dry_run_changes_nothing(sql_db, capsys):
     before = sha(sql_db)
     assert db_admin.main(["downgrade", "--to", m.BASELINE_REVISION], database_url=url(sql_db)) == 0
     out = capsys.readouterr().out
-    assert f"would undo {V3}, {V2}" in out and all(t in out for t in VERIFICATION_TABLES + CLAIM_TABLES)
+    assert f"would undo {V4}, {V3}, {V2}" in out and all(
+        t in out for t in VERIFICATION_TABLES + CLAIM_TABLES + OPERATOR_TABLES)
     assert sha(sql_db) == before and backups(sql_db) == []
 
 
-def test_downgrade_confirm_on_empty_tables(sql_db, capsys):
-    other_rows = {t: n for t, n in rows_by_table(sql_db).items() if t not in VERIFICATION_TABLES + CLAIM_TABLES}
+def test_direct_downgrade_without_wrapper_authorization_is_refused(sql_db):
+    before = sha(sql_db)
+    cfg = m.alembic_config(url(sql_db))
+
+    with pytest.raises(m.SchemaError) as err:
+        m.command.downgrade(cfg, m.BASELINE_REVISION)
+
+    assert err.value.code == "migration_authorization_required"
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+@pytest.mark.parametrize("operation", ["upgrade", "stamp"])
+def test_direct_non_downgrade_commands_without_adapter_are_refused(sql_db, monkeypatch, operation):
+    before = sha(sql_db)
+    cfg = m.alembic_config(url(sql_db))
+    engine_calls = []
+    monkeypatch.setattr(m, "migration_engine", lambda *a, **k: engine_calls.append((a, k)))
+    command = getattr(m.command, operation)
+    target = "head" if operation == "upgrade" else V4
+    with pytest.raises(m.SchemaError) as err:
+        command(cfg, target)
+
+    assert err.value.code == "migration_authorization_required"
+    assert engine_calls == []
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_custom_environment_callback_without_adapter_is_refused(sql_db, monkeypatch):
+    before = sha(sql_db)
+    from alembic.runtime.environment import EnvironmentContext
+
+    cfg = m.alembic_config(url(sql_db))
+    script = m._script()
+    environment = EnvironmentContext(cfg, script, fn=lambda rev, context: (), revision=V4)
+    engine_calls = []
+    monkeypatch.setattr(m, "migration_engine", lambda *a, **k: engine_calls.append((a, k)))
+    with pytest.raises(m.SchemaError) as err:
+        with environment:
+            script.run_env()
+
+    assert err.value.code == "migration_authorization_required"
+    assert engine_calls == []
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_fabricated_backup_records_and_arbitrary_receipts_cannot_authorize(sql_db, monkeypatch):
+    before = sha(sql_db)
+    fake_record = m.BackupRecord("fake.db", "a" * 64, {})
+    engine_calls = []
+    monkeypatch.setattr(m, "migration_engine", lambda *a, **k: engine_calls.append((a, k)))
+
+    for receipt in (fake_record, object()):
+        with pytest.raises(m.SchemaError) as err:
+            m._run_alembic("downgrade", url(sql_db), m.BASELINE_REVISION, receipt=receipt)
+        assert err.value.code == "migration_authorization_invalid"
+
+    assert engine_calls == []
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_public_backup_returns_reporting_record_without_authority(sql_db):
+    signature = inspect.signature(m.backup_database)
+    before_receipts = set(m._VERIFIED_BACKUP_RECEIPTS)
+
+    assert tuple(signature.parameters) == ("database_url", "label")
+    record = m.backup_database(url(sql_db), label="public-api")
+
+    assert isinstance(record, m.BackupRecord)
+    assert record.file_name.endswith("-public-api.db")
+    assert set(m._VERIFIED_BACKUP_RECEIPTS) == before_receipts
+
+
+def test_failed_backup_verification_registers_no_receipt(sql_db, monkeypatch):
+    before_receipts = set(m._VERIFIED_BACKUP_RECEIPTS)
+    monkeypatch.setattr(m, "foreign_key_violations", lambda conn: ["synthetic failure"])
+
+    with pytest.raises(m.SchemaError) as err:
+        m._verified_backup_for_downgrade(url(sql_db), label="failed-verification")
+
+    assert err.value.code == "backup_failed"
+    assert set(m._VERIFIED_BACKUP_RECEIPTS) == before_receipts
+    assert backups(sql_db) == []
+
+
+def test_verified_backup_receipt_is_bound_one_use_and_not_cross_database(sql_db, tmp_path):
+    record, receipt = m._verified_backup_for_downgrade(url(sql_db), label="receipt-lifecycle")
+    assert receipt in m._VERIFIED_BACKUP_RECEIPTS
+
+    other_identity = m._migration_database_identity(url(tmp_path / "other.db"))
+    with pytest.raises(m.SchemaError) as cross_database:
+        m._consume_verified_backup_receipt(receipt, other_identity)
+    assert cross_database.value.code == "migration_authorization_invalid"
+    assert receipt in m._VERIFIED_BACKUP_RECEIPTS
+
+    expected_identity = (
+        m.os.path.normcase(str((sql_db.parent / "backups" / record.file_name).resolve())),
+        record.sha256,
+    )
+    assert m._consume_verified_backup_receipt(
+        receipt, m._migration_database_identity(url(sql_db))) == expected_identity
+    assert receipt not in m._VERIFIED_BACKUP_RECEIPTS
+    with pytest.raises(m.SchemaError) as replay:
+        m._consume_verified_backup_receipt(receipt, m._migration_database_identity(url(sql_db)))
+    assert replay.value.code == "migration_authorization_invalid"
+
+
+@pytest.mark.parametrize("operation,target", [("upgrade", "head"), ("stamp", V4)])
+def test_adapter_supports_upgrade_and_stamp_noops(sql_db, monkeypatch, operation, target):
+    before = sha(sql_db)
+    real_command = getattr(m.command, operation)
+    other_operations = {"upgrade", "downgrade", "stamp"} - {operation}
+    for other in other_operations:
+        monkeypatch.setattr(m.command, other, lambda *a, **k: pytest.fail("wrong Alembic command dispatched"))
+    calls = []
+
+    def selected(cfg, revision):
+        calls.append((cfg, revision))
+        return real_command(cfg, revision)
+
+    monkeypatch.setattr(m.command, operation, selected)
+    m._run_alembic(operation, url(sql_db), target)
+
+    assert len(calls) == 1 and calls[0][1] == V4
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+@pytest.mark.parametrize("target", ["base", "head,heads", f"{V3}+{V4}", "not-a-revision"])
+def test_adapter_rejects_noncanonical_or_ambiguous_targets(sql_db, monkeypatch, target):
+    before = sha(sql_db)
+    monkeypatch.setattr(m.command, "upgrade", lambda *a, **k: pytest.fail("Alembic must not be invoked"))
+
+    with pytest.raises(m.SchemaError) as err:
+        m._run_alembic("upgrade", url(sql_db), target)
+
+    assert err.value.code == "migration_target_invalid"
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_adapter_rejects_unsupported_operation(sql_db, monkeypatch):
+    before = sha(sql_db)
+    monkeypatch.setattr(m.command, "upgrade", lambda *a, **k: pytest.fail("Alembic must not be invoked"))
+
+    with pytest.raises(m.SchemaError) as err:
+        m._run_alembic("current", url(sql_db), "head")
+
+    assert err.value.code == "migration_operation_unsupported"
+    assert sha(sql_db) == before
+
+
+def test_downgrade_to_current_is_noop_without_backup_or_authority(sql_db):
+    before = sha(sql_db)
+
+    result = m.downgrade_database(url(sql_db), V4, confirm=True)
+
+    assert not result.performed
+    assert backups(sql_db) == []
+    assert not m._VERIFIED_BACKUP_RECEIPTS
+    assert sha(sql_db) == before
+
+
+@pytest.mark.parametrize("mismatch", ["operation", "database", "metadata_target", "actual_target"])
+def test_adapter_binding_mismatches_fail_before_engine(sql_db, tmp_path, monkeypatch, mismatch):
+    before = sha(sql_db)
+    real_upgrade = m.command.upgrade
+    engine_calls = []
+    monkeypatch.setattr(m, "migration_engine", lambda *a, **k: engine_calls.append((a, k)))
+
+    def mismatched_upgrade(cfg, target):
+        if mismatch == "operation":
+            cfg.attributes["veilcare_migration_operation"] = "stamp"
+        elif mismatch == "database":
+            cfg.attributes["veilcare_database_url"] = url(tmp_path / "other.db")
+        elif mismatch == "metadata_target":
+            cfg.attributes["veilcare_migration_target"] = V3
+        return real_upgrade(cfg, V3 if mismatch == "actual_target" else target)
+
+    monkeypatch.setattr(m.command, "upgrade", mismatched_upgrade)
+    with pytest.raises(m.SchemaError) as err:
+        m.upgrade_database(url(sql_db), "head")
+
+    assert err.value.code == "migration_authorization_invalid"
+    assert engine_calls == []
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+    assert not m._MIGRATION_EXECUTIONS
+    assert sha(sql_db) == before
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_copied_context_with_different_config_cannot_steal_capability(sql_db, monkeypatch):
+    real_upgrade = m.command.upgrade
+    copied_attempts = []
+
+    def check_copied_context(cfg, target):
+        capability = m._ACTIVE_MIGRATION_EXECUTION.get()
+        copied_config = m.alembic_config(url(sql_db))
+        copied_config.attributes["veilcare_migration_operation"] = "upgrade"
+        copied_config.attributes["veilcare_migration_target"] = target
+        with pytest.raises(m.SchemaError) as err:
+            copy_context().run(
+                m._validate_migration_execution,
+                copied_config, "upgrade", url(sql_db), target, target,
+            )
+        copied_attempts.append(err.value.code)
+        assert capability in m._MIGRATION_EXECUTIONS
+        return real_upgrade(cfg, target)
+
+    monkeypatch.setattr(m.command, "upgrade", check_copied_context)
+    m.upgrade_database(url(sql_db), "head")
+
+    assert copied_attempts == ["migration_authorization_invalid"]
+    assert not m._MIGRATION_EXECUTIONS
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+
+
+def test_nested_adapter_execution_is_rejected_without_corrupting_outer_scope(sql_db, monkeypatch):
+    real_upgrade = m.command.upgrade
+    nested_errors = []
+
+    def attempt_nested(cfg, target):
+        with pytest.raises(m.SchemaError) as err:
+            m._run_alembic("stamp", url(sql_db), V4)
+        nested_errors.append(err.value.code)
+        return real_upgrade(cfg, target)
+
+    monkeypatch.setattr(m.command, "upgrade", attempt_nested)
+    m.upgrade_database(url(sql_db), "head")
+
+    assert nested_errors == ["migration_nested_execution"]
+    assert not m._MIGRATION_EXECUTIONS
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+
+
+def test_copied_context_on_another_thread_cannot_consume_capability(sql_db, monkeypatch):
+    real_upgrade = m.command.upgrade
+    thread_errors = []
+
+    def check_thread(cfg, target):
+        context = copy_context()
+
+        def validate():
+            try:
+                m._validate_migration_execution(cfg, "upgrade", url(sql_db), target, target)
+            except m.SchemaError as exc:
+                thread_errors.append(exc.code)
+
+        worker = Thread(target=lambda: context.run(validate))
+        worker.start()
+        worker.join()
+        assert thread_errors == ["migration_authorization_invalid"]
+        return real_upgrade(cfg, target)
+
+    monkeypatch.setattr(m.command, "upgrade", check_thread)
+    m.upgrade_database(url(sql_db), "head")
+
+    assert not m._MIGRATION_EXECUTIONS
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+
+
+def test_downgrade_confirm_on_empty_tables(sql_db, capsys, monkeypatch):
+    real_backup = m._verified_backup_for_downgrade
+    real_downgrade = m.command.downgrade
+    backup_records = []
+    backup_receipts = []
+    capabilities = []
+    configs = []
+
+    def verified_backup(*args, **kwargs):
+        assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+        record, receipt = real_backup(*args, **kwargs)
+        backup_records.append(record)
+        backup_receipts.append(receipt)
+        return record, receipt
+
+    def authorized_downgrade(cfg, target):
+        capability = m._ACTIVE_MIGRATION_EXECUTION.get()
+        assert capability is not None and backup_records
+        with m._MIGRATION_EXECUTIONS_LOCK:
+            execution = m._MIGRATION_EXECUTIONS.get(capability)
+        assert execution is not None
+        assert execution.config is cfg
+        assert execution.operation == "downgrade"
+        assert execution.database_identity == m._migration_database_identity(url(sql_db))
+        assert execution.target_revision == target == m.BASELINE_REVISION
+        expected_backup_identity = (
+            m.os.path.normcase(str((sql_db.parent / "backups" / backup_records[0].file_name).resolve())),
+            backup_records[0].sha256,
+        )
+        assert execution.backup_receipt_identity == expected_backup_identity
+        assert backup_receipts[0] not in m._VERIFIED_BACKUP_RECEIPTS
+        capabilities.append(capability)
+        configs.append(cfg)
+        return real_downgrade(cfg, target)
+
+    monkeypatch.setattr(m, "_verified_backup_for_downgrade", verified_backup)
+    monkeypatch.setattr(m.command, "downgrade", authorized_downgrade)
+    other_rows = {t: n for t, n in rows_by_table(sql_db).items()
+                  if t not in VERIFICATION_TABLES + CLAIM_TABLES + OPERATOR_TABLES}
     assert db_admin.main(["downgrade", "--to", m.BASELINE_REVISION, "--confirm"], database_url=url(sql_db)) == 0
     out = capsys.readouterr().out
     [bk] = backups(sql_db)
-    assert f"pre-downgrade-{V3}" in bk.name and bk.name in out
-    assert rows(bk, "SELECT version_num FROM alembic_version") == [(V3,)]  # the backup is the pre-downgrade state
+    assert f"pre-downgrade-{V4}" in bk.name and bk.name in out
+    assert rows(bk, "SELECT version_num FROM alembic_version") == [(V4,)]  # the backup is the pre-downgrade state
     assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(m.BASELINE_REVISION,)]
     assert rows_by_table(sql_db) == other_rows
     with closing(sqlite3.connect(f"file:{sql_db.as_posix()}?mode=ro", uri=True)) as conn:
@@ -415,8 +723,72 @@ def test_downgrade_confirm_on_empty_tables(sql_db, capsys):
     assert db_admin.main(["downgrade", "--to", m.BASELINE_REVISION, "--confirm"], database_url=url(sql_db)) == 0
     assert "Nothing to do" in capsys.readouterr().out and len(backups(sql_db)) == 1
     # and the upgrade path still works afterwards
+    assert len(backup_records) == 1 and len(capabilities) == 1
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+    assert capabilities[0] not in m._MIGRATION_EXECUTIONS
+    assert backup_receipts[0] not in m._VERIFIED_BACKUP_RECEIPTS
+    replay_context = m._ACTIVE_MIGRATION_EXECUTION.set(capabilities[0])
+    try:
+        with pytest.raises(m.SchemaError) as replay_error:
+            real_downgrade(configs[0], m.BASELINE_REVISION)
+    finally:
+        m._ACTIVE_MIGRATION_EXECUTION.reset(replay_context)
+    assert replay_error.value.code == "migration_authorization_invalid"
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(m.BASELINE_REVISION,)]
     m.upgrade_database(url(sql_db), "head")
     assert m.inspect_state(url(sql_db)).kind == "current"
+
+
+def test_downgrade_exception_cleans_consumed_capability_and_receipt(sql_db, monkeypatch):
+    real_backup = m._verified_backup_for_downgrade
+    backup_receipts = []
+
+    def capture_backup(*args, **kwargs):
+        record, receipt = real_backup(*args, **kwargs)
+        backup_receipts.append(receipt)
+        return record, receipt
+
+    def fail_command(cfg, target):
+        assert m._ACTIVE_MIGRATION_EXECUTION.get() is not None
+        raise RuntimeError("synthetic command failure")
+
+    monkeypatch.setattr(m, "_verified_backup_for_downgrade", capture_backup)
+    monkeypatch.setattr(m.command, "downgrade", fail_command)
+    with pytest.raises(m.SchemaError) as err:
+        m.downgrade_database(url(sql_db), m.BASELINE_REVISION, confirm=True)
+
+    assert err.value.code == "downgrade_failed"
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+    assert not m._MIGRATION_EXECUTIONS
+    assert backup_receipts and backup_receipts[0] not in m._VERIFIED_BACKUP_RECEIPTS
+    assert len(backups(sql_db)) == 1
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
+
+
+def test_unconsumed_backup_receipt_is_discarded_if_adapter_fails(sql_db, monkeypatch):
+    real_backup = m._verified_backup_for_downgrade
+    real_adapter = m._run_alembic
+    backup_receipts = []
+
+    def capture_backup(*args, **kwargs):
+        record, receipt = real_backup(*args, **kwargs)
+        backup_receipts.append(receipt)
+        return record, receipt
+
+    def fail_downgrade_adapter(operation, *args, **kwargs):
+        if operation == "downgrade":
+            raise m.SchemaError("synthetic_adapter_failure", "Synthetic adapter failure.", "retry")
+        return real_adapter(operation, *args, **kwargs)
+
+    monkeypatch.setattr(m, "_verified_backup_for_downgrade", capture_backup)
+    monkeypatch.setattr(m, "_run_alembic", fail_downgrade_adapter)
+    with pytest.raises(m.SchemaError) as err:
+        m.downgrade_database(url(sql_db), m.BASELINE_REVISION, confirm=True)
+
+    assert err.value.code == "synthetic_adapter_failure"
+    assert backup_receipts and backup_receipts[0] not in m._VERIFIED_BACKUP_RECEIPTS
+    assert m._ACTIVE_MIGRATION_EXECUTION.get() is None
+    assert not m._MIGRATION_EXECUTIONS
 
 
 def rows_by_table(db: Path) -> dict[str, int]:
@@ -462,23 +834,23 @@ def test_downgrade_refused_when_any_e22_table_has_rows(sql_db, fill):
 
 
 def test_rows_written_after_the_check_still_abort_the_downgrade(sql_db, monkeypatch):
-    real_backup = m.backup_database
+    real_backup = m._verified_backup_for_downgrade
     SqlBackedIntents(sql_db, [intent()])
 
     def backup_then_write(*a, **k):
-        record = real_backup(*a, **k)
+        record, receipt = real_backup(*a, **k)
         conn = sqlite3.connect(sql_db)
         insert_minimal(conn, "donation_verifications", {"intent_id": "synthetic-intent-1", "state": "awaiting_payment",
                                                         "created_at": ts(NOW), "updated_at": ts(NOW)})
         conn.commit()
         conn.close()
-        return record
+        return record, receipt
 
-    monkeypatch.setattr(m, "backup_database", backup_then_write)
+    monkeypatch.setattr(m, "_verified_backup_for_downgrade", backup_then_write)
     with pytest.raises(m.SchemaError) as err:
         m.downgrade_database(url(sql_db), m.BASELINE_REVISION, confirm=True)
     assert err.value.code == "downgrade_failed" and "kept" in err.value.next_action
-    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V3,)]
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
     assert counts(sql_db)["donation_verifications"] == 1  # the row survived; nothing was dropped
     assert len(backups(sql_db)) == 1
 
@@ -489,7 +861,7 @@ def test_downgrade_backup_failure_changes_nothing(sql_db, monkeypatch):
     def fail(*a, **k):
         raise m.SchemaError("backup_failed", "synthetic backup failure.", "retry")
 
-    monkeypatch.setattr(m, "backup_database", fail)
+    monkeypatch.setattr(m, "_verified_backup_for_downgrade", fail)
     with pytest.raises(m.SchemaError) as err:
         m.downgrade_database(url(sql_db), m.BASELINE_REVISION, confirm=True)
     assert err.value.code == "backup_failed" and sha(sql_db) == before
@@ -555,7 +927,7 @@ def test_locked_database_is_not_downgraded(sql_db):
     finally:
         blocker.rollback()
         blocker.close()
-    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V3,)]
+    assert rows(sql_db, "SELECT version_num FROM alembic_version") == [(V4,)]
 
 
 def test_startup_never_downgrades_or_prunes(sql_db, monkeypatch):
